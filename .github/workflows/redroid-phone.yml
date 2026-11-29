@@ -31,6 +31,10 @@
 #     activity actually opens the app.
 #   - The ARM64 runner image does NOT ship the Android SDK, so adb is
 #     installed from apt (android-tools-adb).
+#   - Google Drive links are downloaded with gdown (pip), because files
+#     over ~100 MB hit Drive's virus-scan warning page that curl alone
+#     cannot pass. Plain HTTPS URLs still use curl. gdown needs the file
+#     shared as "Anyone with the link".
 #   - GitHub-provided actions (upload-artifact) are arm64-compatible,
 #     per the GitHub-hosted runners reference.
 
@@ -40,7 +44,7 @@ on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: "Direct HTTPS URL of the APK to test (public link, no login)"
+        description: "Direct HTTPS URL of the APK to test (public link, no login; Google Drive links are downloaded with gdown)"
         required: true
         type: string
       wait_seconds:
@@ -156,13 +160,33 @@ jobs:
           FATAL=0
 
           echo "== Download APK =="
-          if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
-            VERDICT="DOWNLOAD_FAILED"
-            REASON="curl could not download the APK URL"
-          elif [ ! -s app.apk ]; then
-            VERDICT="DOWNLOAD_FAILED"
-            REASON="downloaded file is empty"
-          else
+          case "$APK_URL" in
+            *drive.google.com*)
+              echo "Google Drive link detected, downloading with gdown"
+              python3 -m pip install --quiet --break-system-packages gdown \
+                || pip3 install --quiet --break-system-packages gdown
+              FILE_ID=$(echo "$APK_URL" | grep -oE '(id=|/d/)[A-Za-z0-9_-]+' | sed 's/^id=//; s|^/d/||' | head -n 1)
+              if [ -n "$FILE_ID" ]; then
+                gdown --id "$FILE_ID" -O app.apk || true
+              else
+                gdown "$APK_URL" -O app.apk || true
+              fi
+              if [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="gdown could not download the Drive APK URL"
+              fi
+              ;;
+            *)
+              if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="curl could not download the APK URL"
+              elif [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="downloaded file is empty"
+              fi
+              ;;
+          esac
+          if [ "$VERDICT" = "UNKNOWN" ]; then
             MAGIC=$(head -c 2 app.apk | od -An -tx1 | tr -d ' \n')
             if [ "$MAGIC" != "504b" ]; then
               VERDICT="DOWNLOAD_FAILED"
