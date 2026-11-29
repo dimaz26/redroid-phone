@@ -31,6 +31,10 @@
 #     activity actually opens the app.
 #   - The ARM64 runner image does NOT ship the Android SDK, so adb is
 #     installed from apt (android-tools-adb).
+#   - Overlay permission (SYSTEM_ALERT_WINDOW) is granted with appops
+#     AFTER install and BEFORE launch: modded games with a floating menu
+#     otherwise get thrown to the Settings overlay page mid-init (seen in
+#     the Naruto run 5 crash), which can break native init.
 #   - Google Drive links are downloaded with gdown (pip), because files
 #     over ~100 MB hit Drive's virus-scan warning page that curl alone
 #     cannot pass. Plain HTTPS URLs still use curl. gdown needs the file
@@ -221,6 +225,9 @@ jobs:
                 VERDICT="INSTALL_FAILED"
                 REASON="install reported success but no new package appeared (see install.log)"
               else
+                echo "== Grant overlay permission BEFORE launch (mod floating menu needs it; without it the game gets thrown to the Settings page mid-init) =="
+                adb -s "$DEVICE" shell appops set --uid "$PKG" SYSTEM_ALERT_WINDOW allow 2>&1 || true
+                adb -s "$DEVICE" shell appops get --uid "$PKG" SYSTEM_ALERT_WINDOW 2>&1 || true
                 echo "== Launch $PKG (am start, not monkey) =="
                 ACTIVITY=$(adb -s "$DEVICE" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$PKG" 2>/dev/null | tr -d '\r' | grep '/' | tail -n 1 | tr -d ' ')
                 if [ -n "$ACTIVITY" ]; then
