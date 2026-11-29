@@ -1,7 +1,7 @@
-# Redroid Phone — on-demand ARM64 Android 11 test phone (GitHub Actions)
+# Redroid Phone — on-demand ARM64 Android 13 test phone (GitHub Actions)
 #
 # What one run does (one run = one disposable ARM64 phone):
-#   1. Boots Redroid 11 ARM64 in Docker on a GitHub-hosted ARM64 runner.
+#   1. Boots Redroid 13 (64-bit-only) ARM64 in Docker on a GitHub-hosted ARM64 runner.
 #   2. Downloads the APK from the URL given at dispatch time.
 #   3. Installs it, launches it, waits, then screenshots + dumps logcat.
 #   4. Writes verdict.txt: RUNNING / CRASHED / DOWNLOAD_FAILED / INSTALL_FAILED.
@@ -14,18 +14,21 @@
 # Facts this file relies on (checked against live sources, 2026-11-29):
 #   - Runner label `ubuntu-24.04-arm`: GitHub docs, "GitHub-hosted runners
 #     reference" — public repo: 4 vCPU, 16 GB RAM, 14 GB SSD, free/unlimited.
-#   - Image `redroid/redroid:11.0.0-latest`: Docker Hub tags API (checked
-#     2026-11-29 after the first run failed) — 11.0.0 tags are multi-arch
-#     manifest lists (`11.0.0-latest`, `11.0.0-240527`, ...), each holding
-#     amd64 + arm64; there is NO `11.0.0-arm64` tag. Docker on the arm64
-#     runner pulls the arm64 variant of `-latest` automatically.
-#   - Kernel modules: Redroid's Docker Hub quick start — linux-modules-extra,
-#     `modprobe binder_linux devices="binder,hwbinder,vndbinder"`,
-#     `modprobe ashmem_linux`. Whether the GitHub ARM runner kernel ships
-#     these modules is NOT proven by a live run yet: the workflow installs
-#     linux-modules-extra, loads them, verifies a binder interface exists,
-#     and fails fast with a clear message if it does not. If ashmem is
-#     unavailable it falls back to androidboot.use_memfd=true.
+#   - Image `redroid/redroid:13.0.0_64only-latest`: Docker Hub tags API
+#     (checked 2026-11-29) — the 64-bit-only tags are `13.0.0_64only-latest`,
+#     `13.0.0_64only-240527`, ... (multi-arch lists; Docker on the arm64
+#     runner pulls the arm64 variant). There is NO `13.0.0-arm64` tag.
+#     Redroid 11 was dropped: it keeps dying on the new runner kernel
+#     because there is no ashmem module, and the 13 64-bit-only image is
+#     the one proven to boot and run apps (verdict RUNNING).
+#   - Kernel modules: binder is PROVEN working on the GitHub ARM runner
+#     (binderfs mount + binder_linux in lsmod, live run 2026-11-29).
+#     ashmem is NOT available on the runner kernel, so the workflow falls
+#     back to androidboot.use_memfd=true.
+#   - Launch uses `am start`, NOT `monkey`: monkey silently fails to
+#     launch anything on Redroid (proven by a run whose screenshot showed
+#     only the home screen), while `am start` on the resolved launcher
+#     activity actually opens the app.
 #   - The ARM64 runner image does NOT ship the Android SDK, so adb is
 #     installed from apt (android-tools-adb).
 #   - GitHub-provided actions (upload-artifact) are arm64-compatible,
@@ -55,7 +58,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
-      REDROID_IMAGE: redroid/redroid:11.0.0-latest
+      REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
       DEVICE: localhost:5555
     steps:
       - name: Show runner info
@@ -194,8 +197,13 @@ jobs:
                 VERDICT="INSTALL_FAILED"
                 REASON="install reported success but no new package appeared (see install.log)"
               else
-                echo "== Launch $PKG =="
-                adb -s "$DEVICE" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > launch.log 2>&1 || true
+                echo "== Launch $PKG (am start, not monkey) =="
+                ACTIVITY=$(adb -s "$DEVICE" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$PKG" 2>/dev/null | tr -d '\r' | grep '/' | tail -n 1 | tr -d ' ')
+                if [ -n "$ACTIVITY" ]; then
+                  adb -s "$DEVICE" shell am start -W -n "$ACTIVITY" > launch.log 2>&1 || true
+                else
+                  echo "could not resolve launcher activity for $PKG" > launch.log
+                fi
                 echo "Waiting ${WAIT}s..."
                 sleep "$WAIT"
                 echo "== Screenshot + logcat =="
