@@ -14,8 +14,11 @@
 # Facts this file relies on (checked against live sources, 2026-11-29):
 #   - Runner label `ubuntu-24.04-arm`: GitHub docs, "GitHub-hosted runners
 #     reference" — public repo: 4 vCPU, 16 GB RAM, 14 GB SSD, free/unlimited.
-#   - Image `redroid/redroid:11.0.0-arm64`: Docker Hub redroid/redroid
-#     overview (Android 11 ships as 11.0.0-latest / -amd64 / -arm64).
+#   - Image `redroid/redroid:11.0.0-latest`: Docker Hub tags API (checked
+#     2026-11-29 after the first run failed) — 11.0.0 tags are multi-arch
+#     manifest lists (`11.0.0-latest`, `11.0.0-240527`, ...), each holding
+#     amd64 + arm64; there is NO `11.0.0-arm64` tag. Docker on the arm64
+#     runner pulls the arm64 variant of `-latest` automatically.
 #   - Kernel modules: Redroid's Docker Hub quick start — linux-modules-extra,
 #     `modprobe binder_linux devices="binder,hwbinder,vndbinder"`,
 #     `modprobe ashmem_linux`. Whether the GitHub ARM runner kernel ships
@@ -52,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
-      REDROID_IMAGE: redroid/redroid:11.0.0-arm64
+      REDROID_IMAGE: redroid/redroid:11.0.0-latest
       DEVICE: localhost:5555
     steps:
       - name: Show runner info
