@@ -167,7 +167,7 @@ jobs:
                 || pip3 install --quiet --break-system-packages gdown
               FILE_ID=$(echo "$APK_URL" | grep -oE '(id=|/d/)[A-Za-z0-9_-]+' | sed 's/^id=//; s|^/d/||' | head -n 1)
               if [ -n "$FILE_ID" ]; then
-                gdown --id "$FILE_ID" -O app.apk || true
+                gdown "$FILE_ID" -O app.apk || true
               else
                 gdown "$APK_URL" -O app.apk || true
               fi
