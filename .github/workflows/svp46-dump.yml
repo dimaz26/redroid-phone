@@ -74,6 +74,8 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\procdump.zip" -DestinationPath "$env:RUNNER_TEMP\procdump" -Force
           $dmp = "$env:RUNNER_TEMP\SVPManager.dmp"
           & "$env:RUNNER_TEMP\procdump\procdump64.exe" -ma -accepteula $svpPid $dmp
+          Write-Host "procdump exit code: $LASTEXITCODE (dump verified by Test-Path below, not by exit code)"
+          $LASTEXITCODE = 0
           if (-not (Test-Path $dmp)) { Write-Error 'ProcDump produced no dump file'; exit 1 }
           $f = Get-Item $dmp
           Write-Host "Dump size: $($f.Length) bytes ($([math]::Round($f.Length/1MB,1)) MB)"
