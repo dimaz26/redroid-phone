@@ -1,0 +1,101 @@
+name: SVP 4.6 memory dump
+
+# Research only: run the official SVP 4.6 installer on a real Windows
+# runner and dump SVPManager.exe process memory, so the packed binary
+# can be inspected unpacked. No mod is built here.
+on:
+  workflow_dispatch:
+
+jobs:
+  dump:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download SVP 4.6 installer (official svp-team.com)
+        shell: powershell
+        run: |
+          $url = 'https://www.svp-team.com/files/svp4-pro.4.6.296-1.exe'
+          $exe = "$env:RUNNER_TEMP\svp4-pro.4.6.296-1.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          $f = Get-Item $exe
+          Write-Host "Size: $($f.Length) bytes (expected 379555456)"
+          $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+          Write-Host "SHA-256: $h"
+          if ($h -ne 'FB4354087A6FDA35CC5D2E592DC348696B0D967F2647126CC95E5085A628134A') {
+            Write-Error 'SHA-256 mismatch with the dissected installer copy'
+            exit 1
+          }
+          Write-Host 'Installer OK: size + hash match the dissected copy'
+
+      - name: Install (silent QtIFW) or extract with 7z
+        shell: powershell
+        run: |
+          $exe = "$env:RUNNER_TEMP\svp4-pro.4.6.296-1.exe"
+          $mgr = $null
+          Write-Host 'Attempt 1: silent QtIFW install'
+          $p = Start-Process -FilePath $exe -ArgumentList '--platform','minimal','--accept-licenses','--accept-messages','--confirm-command','--root','C:\SVP4','install' -PassThru
+          if (-not $p.WaitForExit(600000)) {
+            Write-Host 'Silent install timed out after 10 min, killing installer'
+            try { $p.Kill() } catch {}
+            Start-Sleep -Seconds 5
+          }
+          Write-Host "Installer exit code: $($p.ExitCode)"
+          if (Test-Path 'C:\SVP4\SVPManager.exe') { $mgr = 'C:\SVP4\SVPManager.exe' }
+          if (-not $mgr) {
+            Write-Host 'Attempt 2: 7z-extract the installer payload'
+            New-Item -ItemType Directory -Force -Path 'C:\SVP4x' | Out-Null
+            & 'C:\Program Files\7-Zip\7z.exe' x $exe -o'C:\SVP4x' -y | Select-Object -Last 5
+            $found = Get-ChildItem 'C:\SVP4x' -Recurse -Filter 'SVPManager.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $mgr = $found.FullName }
+          }
+          if (-not $mgr) { Write-Error 'SVPManager.exe not found after install AND extraction'; exit 1 }
+          Write-Host "SVPManager found at: $mgr"
+          $mgr | Out-File "$env:RUNNER_TEMP\mgr_path.txt" -NoNewline
+
+      - name: Run SVPManager and verify it stays alive
+        shell: powershell
+        run: |
+          $mgr = Get-Content "$env:RUNNER_TEMP\mgr_path.txt" -Raw
+          Write-Host "Launching: $mgr"
+          $p = Start-Process -FilePath $mgr -PassThru
+          Start-Sleep -Seconds 60
+          $proc = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+          if (-not $proc) { $proc = Get-Process SVPManager -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          if (-not $proc) { Write-Error 'SVPManager did not stay running (no process after 60 s)'; exit 1 }
+          Write-Host "SVPManager RUNNING: pid=$($proc.Id) path=$($proc.Path) WS=$([math]::Round($proc.WorkingSet64/1MB,1)) MB"
+          $proc.Id | Out-File "$env:RUNNER_TEMP\svp_pid.txt" -NoNewline
+          Get-Process SVPManager | Format-Table Id, ProcessName, WorkingSet64, Path -AutoSize | Out-String | Write-Host
+
+      - name: Dump memory with ProcDump (Sysinternals)
+        shell: powershell
+        run: |
+          $pid = Get-Content "$env:RUNNER_TEMP\svp_pid.txt" -Raw
+          Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile "$env:RUNNER_TEMP\procdump.zip"
+          Expand-Archive "$env:RUNNER_TEMP\procdump.zip" -DestinationPath "$env:RUNNER_TEMP\procdump" -Force
+          $dmp = "$env:RUNNER_TEMP\SVPManager.dmp"
+          & "$env:RUNNER_TEMP\procdump\procdump64.exe" -ma -accepteula $pid $dmp
+          if (-not (Test-Path $dmp)) { Write-Error 'ProcDump produced no dump file'; exit 1 }
+          $f = Get-Item $dmp
+          Write-Host "Dump size: $($f.Length) bytes ($([math]::Round($f.Length/1MB,1)) MB)"
+          Write-Host 'Checking for license-server strings inside the dump...'
+          $bytes = [System.IO.File]::ReadAllBytes($dmp)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $uni = [System.Text.Encoding]::Unicode.GetString($bytes)
+          foreach ($s in @('svp-team.com', 'main.updates.server', 'www.svp-team')) {
+            Write-Host "$s  ASCII=$($ascii.Contains($s))  UTF16=$($uni.Contains($s))"
+          }
+
+      - name: Compress dump with 7z
+        shell: powershell
+        run: |
+          & 'C:\Program Files\7-Zip\7z.exe' a -mx=9 -mmt=on "$env:RUNNER_TEMP\SVPManager.dmp.7z" "$env:RUNNER_TEMP\SVPManager.dmp"
+          $f = Get-Item "$env:RUNNER_TEMP\SVPManager.dmp.7z"
+          Write-Host "Compressed dump: $($f.Length) bytes ($([math]::Round($f.Length/1MB,1)) MB)"
+
+      - name: Upload dump artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: svp46-memory-dump
+          path: ${{ runner.temp }}\SVPManager.dmp.7z
+          retention-days: 7
+          if-no-files-found: error
