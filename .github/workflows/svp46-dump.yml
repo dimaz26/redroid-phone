@@ -69,11 +69,11 @@ jobs:
       - name: Dump memory with ProcDump (Sysinternals)
         shell: powershell
         run: |
-          $pid = Get-Content "$env:RUNNER_TEMP\svp_pid.txt" -Raw
+          $svpPid = Get-Content "$env:RUNNER_TEMP\svp_pid.txt" -Raw
           Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile "$env:RUNNER_TEMP\procdump.zip"
           Expand-Archive "$env:RUNNER_TEMP\procdump.zip" -DestinationPath "$env:RUNNER_TEMP\procdump" -Force
           $dmp = "$env:RUNNER_TEMP\SVPManager.dmp"
-          & "$env:RUNNER_TEMP\procdump\procdump64.exe" -ma -accepteula $pid $dmp
+          & "$env:RUNNER_TEMP\procdump\procdump64.exe" -ma -accepteula $svpPid $dmp
           if (-not (Test-Path $dmp)) { Write-Error 'ProcDump produced no dump file'; exit 1 }
           $f = Get-Item $dmp
           Write-Host "Dump size: $($f.Length) bytes ($([math]::Round($f.Length/1MB,1)) MB)"
