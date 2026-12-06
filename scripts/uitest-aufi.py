@@ -1,5 +1,49 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v5 (run 7).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v6 (run 8).
+
+v6 fixes (from run 7 / RUN7-VERDICT.md):
+  (1) APPLY FIRST, STORY MEMORY LAST (stage 6 reorder). Run 7 biang:
+      Story memory was tapped first, then header back left the
+      Translate screen BEFORE Apply was looked for — Auto ON + Google
+      were discarded on exit (re-open: auto=False, Google
+      selected=None). Apply has NEVER been tapped in any run. v6 taps
+      Apply NOW, while still on the Translate screen (the Button is
+      at [32,1056][688,1160], cd 'Apply', centre (360,1108) — above
+      the nav-bar zone; evidence run 7 dump 08), verifies
+      persistence, and only THEN Story memory.
+  (2) STORY MEMORY REDEFINED AS CONTENT, not a screen: the check is
+      now `story-memory-konten-terbuka`, proven by the POSITIVE line
+      'No stories yet. Memory is created when you translate a chapter
+      with Gemini.' (evidence run 7 dump 08b — present after the tap,
+      absent in 08b-scroll before it). Tapping Story memory EXPANDS
+      the section inline on the SAME Translate screen (header stays
+      'Translate & rewrite') — the v5 check wrongly required 'Auto
+      translation' to be ABSENT, an absence caused by the scroll, not
+      a screen change. Bonus behaviour: memory is created by
+      translating with Gemini, not Google — so story #2 cannot be
+      fabricated on a fresh phone without the Gemini-with-key path;
+      do not force it.
+  (3) REWRITE BANNER RULE: a bare 'Premium' TextView TAG next to a
+      feature label ('Smooth rewrite') is NOT a paywall — only a
+      blocking sheet/dialog CTA counts (Upgrade/Subscribe/Buy/
+      Go Premium). Run 7 false positive: the promo opened the
+      settings screen; the only 'Premium' node was the tag at
+      [323,532][419,560] (dump 15c-rewrite-open), zero
+      Upgrade/Subscribe nodes. blocking_paywall() implements this
+      and is used for the rewrite AND voice-picker banner checks.
+  (4) persist_how reports MEASURED VALUES (auto=X, Google
+      selected=Y), not a static method label; the 'screen closed'
+      branch is only used when Apply was REALLY tapped — otherwise
+      the record says 'left without Apply'.
+  (5) VOICE PICKER: try 'Reading Settings' inside the Options menu
+      (Button [40,874][680,978] in run 7 dump 15d-options-menu —
+      never tried), then the expanded player ('Expand player' @
+      (83,1120) in the player bar). Log every entry found on each
+      screen. Note: the Options menu itself has no voice entry
+      (full list: close, Auto-advance, Auto-play, View web page,
+      Reading Settings, Text Replacement, Save URL, Save offline).
+      Redroid has no TTS engine — proof max = picker opens + a voice
+      is selectable without a blocking paywall (no audio).
 
 Reads pkg.txt (package written by the verdict step). Writes:
   uitest/<stage>.png, uitest/<stage>.xml, uitest/uitest.log
@@ -327,6 +371,29 @@ def has_any(nodes, candidates, substr=False):
             return True, c
     return False, None
 
+# Blocking-paywall CTA labels (buttons on a sheet/dialog that stop
+# the user). A bare 'Premium' tag is deliberately NOT in this list.
+PAYWALL_CTA = ["Upgrade", "Subscribe", "Berlangganan", "Beli",
+               "Go Premium", "Subscribe now"]
+
+def blocking_paywall(nodes):
+    """(is_blocked, cta) — True only when a BLOCKING paywall CTA is on
+    screen (a sheet/dialog button: Upgrade / Subscribe / Buy /
+    Go Premium).
+    v6 (run 7 correction 2): a bare 'Premium' TextView TAG next to a
+    feature label ('Smooth rewrite') is NOT a paywall — the promo
+    opens the settings screen, not a blocking sheet. Run 7 dump
+    15c-rewrite-open.xml has exactly one 'Premium' node (the tag at
+    [323,532][419,560]) and zero Upgrade/Subscribe nodes, yet the v5
+    rule ('Premium' anywhere = banner) flagged it. Used for the
+    rewrite AND voice-picker banner checks."""
+    for n in nodes:
+        hay = (n["text"] + " " + n["cd"])
+        for cta in PAYWALL_CTA:
+            if cta.lower() in hay.lower():
+                return True, cta
+    return False, None
+
 def find_tap(nodes, needle, exact=False):
     cands = []
     for n in nodes:
@@ -465,17 +532,24 @@ def on_tab_screen(nodes):
     return any(has_text(nodes, t) for t in
                ["Home", "Library", "Profile", "Beranda", "Pustaka", "Profil"])
 
-def is_story_memory_screen(nodes):
-    """True only when the dump CONTENT proves the Story memory screen
-    is open: its header text present, the Translate screen's own
-    markers ("Auto translation" — the screen that HOLDS the Story
-    memory button) absent, and no launcher markers.
-    v5 (run 6 correction): v4 checked pid-alive only and wrongly
-    passed on a launcher dump. Note the Translate settings screen
-    itself contains a "Story memory" BUTTON, so that text alone does
-    not prove the screen opened."""
-    return (has_text(nodes, "Story memory", exact=False)
-            and not has_text(nodes, "Auto translation", exact=False)
+def story_memory_content_open(nodes):
+    """True only when the dump CONTENT proves the Story memory section
+    is expanded inline: the POSITIVE line 'No stories yet...' present
+    and no launcher markers.
+    v6 (run 7 correction 1): tapping Story memory EXPANDS the section
+    inline on the SAME Translate screen (header stays 'Translate &
+    rewrite') — it does NOT open a separate screen. The v5 check
+    wrongly required 'Auto translation' to be ABSENT; that absence
+    was caused by the scroll, not a screen change. A 'new screen'
+    discriminator must be POSITIVE content that only exists on the
+    target screen — here the 'No stories yet' line itself.
+    Evidence (run 7): dump 08b-story-memory.xml contains
+    'No stories yet. Memory is created when you translate a chapter
+    with Gemini.'; dump 08b-story-memory-scroll.xml (before the tap)
+    does not. Note: memory is created by translating with Gemini —
+    a 2nd story cannot be fabricated on a fresh phone without the
+    Gemini-with-key path, so #2 stays unproven."""
+    return (has_text(nodes, "No stories yet", exact=False)
             and not is_launcher_dump(nodes))
 
 def story_count(nodes):
@@ -710,7 +784,7 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v5 start pkg={PKG}")
+    log(f"uitest v6 start pkg={PKG}")
 
     # ---------- Stage 0: home after launch ----------
     ensure_foreground()
@@ -971,54 +1045,20 @@ def main():
             log(f"RadioButton selected: Google={google_selected} "
                 f"Gemini={gemini_selected}")
             alive, _ = pid_alive()
-            # v5: STORY MEMORY FIRST (it lives on this screen), with a
-            # nav-bar-safe tap — run 6 biang: after Auto ON the content
-            # grows and the button drops to bounds [66,1176][654,1280],
-            # centre (360,1228) inside the system nav-bar zone, so a
-            # plain tap hit the system Home button and kicked the app
-            # to the launcher. tap_node_safe swipes up until the
-            # button's centre is above y=1184, then taps.
-            # The screen check verifies DUMP CONTENT (header "Story
-            # memory" + no launcher markers) — v4's pid-only check
-            # wrongly passed on a launcher dump (RUN6-VERDICT.md
-            # correction). A 2nd story cannot be fabricated on a fresh
-            # phone, so #2 itself stays unproven — this proves the
-            # screen opens and logs the stored count (0 stories).
-            if budget_left():
-                sm = find_tap(n8, "Story memory", exact=False)
-                if sm is not None:
-                    tapped_sm = tap_node_safe(
-                        sm,
-                        lambda ns: find_tap(ns, "Story memory", exact=False),
-                        "08b-story-memory-scroll")
-                    sleep(2)
-                    xml8b = dump("08b-story-memory")
-                    shot("08b-story-memory")
-                    n8b2 = parse_nodes(xml8b)
-                    log("STORY-MEMORY texts: " + " | ".join(all_texts(n8b2)))
-                    sm_open = is_story_memory_screen(n8b2)
-                    count = story_count(n8b2)
-                    alive2, _ = pid_alive()
-                    check("story-memory-layar-terbuka",
-                          bool(tapped_sm and sm_open and alive2),
-                          f"screen content verified={sm_open}; stored={count}")
-                    if sm_open:
-                        # Back to the Translate screen (header back
-                        # button first; safe_back as fallback).
-                        tap_header_back(n8b2)
-                        sleep(1)
-                else:
-                    check("story-memory-layar-terbuka", False,
-                          "Story memory button not found on Translate screen")
-            # v5: TAP APPLY, then verify the choice PERSISTED (run 6:
-            # Apply was never tapped, so persistence was unproven).
-            # After Apply the screen either closes to Profile (then
-            # re-open the settings and re-verify Auto ON + Google
-            # selected) or stays (then Apply must be gone and Google
-            # still selected=true).
+            # v6 (run 7 lesson): APPLY FIRST, STORY MEMORY LAST.
+            # Run 7 biang: Story memory was tapped first, then header
+            # back left the Translate screen BEFORE Apply was looked
+            # for — Auto ON + Google were discarded on exit (re-open:
+            # auto=False, Google selected=None). Apply has NEVER been
+            # tapped in any run. Tap it NOW, while still on the
+            # Translate screen (the Button is at [32,1056][688,1160],
+            # cd 'Apply', centre (360,1108) — above the nav-bar zone;
+            # evidence run 7 dump 08), verify persistence, and only
+            # THEN Story memory.
             apply_tapped = False
             persisted = False
             persist_how = ""
+            cur_nodes = n8  # Translate screen nodes after the Google tap
             if budget_left():
                 xml8p = dump("08c-before-apply")
                 n8p = parse_nodes(xml8p)
@@ -1038,7 +1078,15 @@ def main():
                 shot("08d-after-apply")
                 n8d = parse_nodes(xml8d)
                 log("AFTER-APPLY texts: " + " | ".join(all_texts(n8d)[:160]))
-                if on_tab_screen(n8d):
+                # v6: the "screen closed" branch is only used when
+                # Apply was REALLY tapped. If we left the screen
+                # without Apply, record "left without Apply" — never
+                # attribute a Back-exit to Apply (run 7
+                # mis-attribution). persist_how reports MEASURED
+                # VALUES (auto=X, Google selected=Y), not a static
+                # method label (run 7: the label said "auto ON +
+                # Google selected" while the values were False/None).
+                if on_tab_screen(n8d) and apply_tapped:
                     # Screen closed to a tab screen — re-open the
                     # settings and re-verify the saved state.
                     if open_translate_settings():
@@ -1050,18 +1098,35 @@ def main():
                         log(f"re-opened settings: auto={auto2} "
                             f"Google selected={goog2}")
                         persisted = bool(auto2 and goog2)
-                        persist_how = ("screen closed + re-opened: "
-                                       "auto ON + Google selected")
+                        persist_how = (f"screen closed by Apply + "
+                                       f"re-opened: auto={auto2} "
+                                       f"Google selected={goog2}")
+                        cur_nodes = n8e
                     else:
-                        persist_how = ("screen closed but settings "
-                                       "could not be re-opened")
+                        persist_how = ("screen closed by Apply but "
+                                       "settings could not be re-opened")
+                        # cur_nodes is stale (pre-Apply Translate dump)
+                        # — force the Story memory step to re-open.
+                        cur_nodes = []
+                elif on_tab_screen(n8d):
+                    auto_l = switch_checked(n8d, "Auto translation")
+                    goog_l = radio_selected(n8d, "Google")
+                    persist_how = (f"left without Apply (screen on tab "
+                                   f"screen): auto={auto_l} "
+                                   f"Google selected={goog_l}")
+                    persisted = False
+                    # Not on the Translate screen anymore and Apply was
+                    # never tapped — do not trust the stale n8 dump.
+                    cur_nodes = []
                 else:
                     apply_gone = not has_text(n8d, "Apply", exact=True)
                     goog3 = radio_selected(n8d, "Google")
-                    persisted = bool(apply_gone and goog3)
+                    persisted = bool(apply_tapped and apply_gone and goog3)
                     persist_how = (f"still on Translate screen: "
+                                   f"Apply tapped={apply_tapped} "
                                    f"Apply gone={apply_gone} "
                                    f"Google selected={goog3}")
+                    cur_nodes = n8d
                 log(f"persist check: persisted={persisted} ({persist_how})")
             check("pilih-penerjemah-google",
                   bool(auto_on and google_selected and apply_tapped
@@ -1069,6 +1134,54 @@ def main():
                   f"auto_on={auto_on} Google selected={google_selected} "
                   f"Apply tapped={apply_tapped} persisted={persisted} "
                   f"({persist_how})")
+            # v6: STORY MEMORY LAST (it lives on this screen), with a
+            # nav-bar-safe tap — run 6 biang: after Auto ON the content
+            # grows and the button drops to bounds [66,1176][654,1280],
+            # centre (360,1228) inside the system nav-bar zone, so a
+            # plain tap hit the system Home button and kicked the app
+            # to the launcher. tap_node_safe swipes up until the
+            # button's centre is above y=1184, then taps.
+            # The check is CONTENT-based (v6 redefinition): the section
+            # EXPANDS inline on the same Translate screen — proof is
+            # the positive line "No stories yet..." (see
+            # story_memory_content_open), NOT the absence of
+            # Translate-screen text (that absence was caused by the
+            # scroll — run 7 correction 1). A 2nd story cannot be
+            # fabricated on a fresh phone (memory is created by
+            # translating with Gemini), so this proves the content
+            # opens and logs the stored count (0 stories), nothing more.
+            if budget_left():
+                if not (has_text(cur_nodes, "Story memory", exact=False)
+                        or has_text(cur_nodes, "Auto translation",
+                                    exact=False)):
+                    # Not on the Translate screen anymore — re-open it.
+                    if open_translate_settings():
+                        xml8s = dump("08s-reopen-story")
+                        cur_nodes = parse_nodes(xml8s)
+                    else:
+                        cur_nodes = []
+                sm = find_tap(cur_nodes, "Story memory", exact=False)
+                if sm is not None:
+                    tapped_sm = tap_node_safe(
+                        sm,
+                        lambda ns: find_tap(ns, "Story memory", exact=False),
+                        "08b-story-memory-scroll")
+                    sleep(2)
+                    xml8b = dump("08b-story-memory")
+                    shot("08b-story-memory")
+                    n8b2 = parse_nodes(xml8b)
+                    log("STORY-MEMORY texts: " + " | ".join(all_texts(n8b2)))
+                    sm_open = story_memory_content_open(n8b2)
+                    count = story_count(n8b2)
+                    alive2, _ = pid_alive()
+                    check("story-memory-konten-terbuka",
+                          bool(tapped_sm and sm_open and alive2),
+                          f"inline content open={sm_open}; stored={count}; "
+                          f"note: memory is created by translating with "
+                          f"Gemini, so #2 cannot be fabricated here")
+                else:
+                    check("story-memory-konten-terbuka", False,
+                          "Story memory button not found on Translate screen")
             # Leave stage 6 on a tab screen if we are still on the
             # Translate screen — but NEVER Back blindly: dump first;
             # only go back when the Translate screen is actually
@@ -1084,7 +1197,7 @@ def main():
         else:
             check("pilih-penerjemah-google", False,
                   "row 'AI Translation Settings' not found")
-            check("story-memory-layar-terbuka", False,
+            check("story-memory-konten-terbuka", False,
                   "Translate settings never opened")
 
     # ---------- Stage 7: buka bab via kartu contoh di Beranda ----------
@@ -1228,8 +1341,11 @@ def main():
               f"play tapped={played}; app alive after play")
         # (c) REWRITE PROMO (best effort): the reader shows a
         # "New: Smooth rewrite with AI" promo button. Tap it and check
-        # the app stays alive with no Premium/Upgrade banner (premium
-        # is patched open, so the rewrite flow should not paywall).
+        # the app stays alive with no blocking paywall (premium is
+        # patched open, so the rewrite flow should not paywall).
+        # v6 (run 7 correction 2): the banner rule counts ONLY a
+        # blocking CTA (blocking_paywall) — a bare 'Premium' tag next
+        # to the 'Smooth rewrite' label is NOT a paywall.
         ensure_foreground()
         xmlr = dump("15c-rewrite-check")
         nr = parse_nodes(xmlr)
@@ -1241,28 +1357,35 @@ def main():
             shot("15c-rewrite-open")
             nr2 = parse_nodes(xmlr2)
             log("REWRITE-OPEN texts: " + " | ".join(all_texts(nr2)[:160]))
-            banner = any(has_text(nr2, b) for b in
-                         ["Premium", "Upgrade", "Go Premium"])
+            banner, banner_cta = blocking_paywall(nr2)
             alive, _ = pid_alive()
             check("rewrite-promo-tanpa-paywall", bool(alive and not banner),
-                  f"banner={banner}; app alive={alive}")
+                  f"banner={banner} cta={banner_cta}; app alive={alive}")
             safe_back()
             sleep(1)
         else:
             check("rewrite-promo-tanpa-paywall", False,
                   "Smooth rewrite promo button not found in reader")
-        # (d) VOICE PICKER via Options: the reader dump has no voice
-        # nodes (run 5 diagnosis) — the entry point is most likely
-        # behind the Options button (or the expanded player). Open
-        # Options, log every clickable entry (evidence for next runs),
-        # then tap a voice entry if one appears. Redroid has no TTS
-        # engine, so proof = picker opens + a voice is selectable
-        # without a Premium banner (no audio).
+        # (d) VOICE PICKER: v6 (run 7) — the Options menu has NO voice
+        # entry (full list logged in run 7 dump 15d-options-menu:
+        # close, Auto-advance, Auto-play, View web page, Reading
+        # Settings, Text Replacement, Save URL, Save offline). Try
+        # (1) 'Reading Settings' inside the Options menu (Button
+        # [40,874][680,978] in run 7 dump 15d — never tried), then
+        # (2) the expanded player ('Expand player' @ (83,1120) in the
+        # player bar). Log every entry found on each screen (evidence
+        # for next runs). Redroid has no TTS engine, so proof = picker
+        # opens + a voice is selectable without a blocking paywall
+        # (no audio). The check is recorded ONCE at the end, from
+        # whichever path opened the picker.
         ensure_foreground()
         xmlo = dump("15d-options-check")
         no = parse_nodes(xmlo)
         dismiss_tts_dialog(no)
         opt = find_tap(no, "Options", exact=True)
+        picker_nodes = None
+        picker_how = ""
+        voice_detail = ""
         if opt is not None:
             tap_node(opt)
             sleep(2)
@@ -1271,33 +1394,108 @@ def main():
             nm = parse_nodes(xmlm)
             log("OPTIONS-MENU texts: " + " | ".join(all_texts(nm)))
             log("OPTIONS-MENU clickable: " + clickable_list(nm))
-            voice_opened = False
-            for cand in ["Voice", "Suara", "Gadis", "Ardi"]:
-                n_voice = find_tap(nm, cand, exact=False)
-                if n_voice is not None:
-                    tap_node(n_voice)
-                    voice_opened = True
-                    log(f"voice entry tapped via {cand!r}")
-                    break
-            if voice_opened:
+            # (1) Reading Settings inside the Options menu.
+            rs = find_tap(nm, "Reading Settings", exact=False)
+            if rs is None:
+                rs = find_tap(nm, "Pengaturan Membaca", exact=False)
+            if rs is not None:
+                tap_node(rs)
                 sleep(2)
-                xmlv = dump("15e-voice-picker")
-                shot("15e-voice-picker")
-                nv = parse_nodes(xmlv)
-                log("VOICE-PICKER texts: " + " | ".join(all_texts(nv)[:160]))
-                dismiss_tts_dialog(nv)
-                has_voice = any(has_text(nv, v) for v in
+                xmlrs = dump("15e-reading-settings")
+                shot("15e-reading-settings")
+                nrs = parse_nodes(xmlrs)
+                log("READING-SETTINGS texts: "
+                    + " | ".join(all_texts(nrs)))
+                log("READING-SETTINGS clickable: "
+                    + clickable_list(nrs))
+                dismiss_tts_dialog(nrs)
+                for cand in ["Voice", "Suara", "Gadis", "Ardi", "Google",
+                             "Device", "TikTok"]:
+                    n_voice = find_tap(nrs, cand, exact=False)
+                    if n_voice is not None:
+                        tap_node(n_voice)
+                        picker_how = (f"via Reading Settings / {cand!r}")
+                        log(f"voice entry tapped {picker_how}")
+                        break
+                if picker_how:
+                    sleep(2)
+                    xmlv = dump("15e-voice-picker")
+                    shot("15e-voice-picker")
+                    picker_nodes = parse_nodes(xmlv)
+                    log("VOICE-PICKER texts: "
+                        + " | ".join(all_texts(picker_nodes)[:160]))
+                else:
+                    voice_detail = ("no voice entry in Reading Settings; "
+                                    "clickable: " + clickable_list(nrs))
+                    # Back to the reader for attempt (2) below.
+                    tap_header_back(nrs)
+                    sleep(2)
+            else:
+                voice_detail = "no 'Reading Settings' entry in Options menu"
+                # Close the Options sheet, then try the player.
+                safe_back()
+                sleep(1)
+            # (2) Expanded player — only if (1) did not open a picker.
+            if picker_nodes is None and budget_left():
+                ensure_foreground()
+                xmlp2 = dump("15f-player-check")
+                np2 = parse_nodes(xmlp2)
+                dismiss_tts_dialog(np2)
+                if not is_reader_open(np2):
+                    voice_detail += ("; reader not showing after "
+                                     "back-out (cannot try expanded player)")
+                else:
+                    exp = find_tap(np2, "Expand player", exact=True)
+                    if exp is not None:
+                        tap_node(exp)
+                        sleep(2)
+                        xmle = dump("15f-player-expanded")
+                        shot("15f-player-expanded")
+                        ne = parse_nodes(xmle)
+                        log("EXPANDED-PLAYER texts: "
+                            + " | ".join(all_texts(ne)[:160]))
+                        log("EXPANDED-PLAYER clickable: "
+                            + clickable_list(ne))
+                        dismiss_tts_dialog(ne)
+                        for cand in ["Voice", "Suara", "Gadis", "Ardi",
+                                     "Google", "Device", "TikTok"]:
+                            n_voice = find_tap(ne, cand, exact=False)
+                            if n_voice is not None:
+                                tap_node(n_voice)
+                                picker_how = (f"via expanded player / "
+                                              f"{cand!r}")
+                                log(f"voice entry tapped {picker_how}")
+                                break
+                        if picker_how:
+                            sleep(2)
+                            xmlv2 = dump("15g-voice-picker")
+                            shot("15g-voice-picker")
+                            picker_nodes = parse_nodes(xmlv2)
+                            log("VOICE-PICKER texts: "
+                                + " | ".join(all_texts(picker_nodes)[:160]))
+                        else:
+                            voice_detail += ("; no voice entry in expanded "
+                                             "player; clickable: "
+                                             + clickable_list(ne))
+                    else:
+                        voice_detail += "; 'Expand player' not found"
+            if picker_nodes is not None:
+                if has_text(picker_nodes, "No speech voice installed"):
+                    dismiss_tts_dialog(picker_nodes)
+                    sleep(2)
+                    xmlv3 = dump("15h-voice-picker-clean")
+                    picker_nodes = parse_nodes(xmlv3)
+                has_voice = any(has_text(picker_nodes, v) for v in
                                 ["Gadis", "Ardi", "Google", "Device", "TikTok"])
-                banner = any(has_text(nv, b) for b in
-                             ["Premium", "Upgrade", "Go Premium"])
+                banner, banner_cta = blocking_paywall(picker_nodes)
                 alive, _ = pid_alive()
                 check("voice-picker-tanpa-banner",
                       bool(has_voice and not banner and alive),
-                      f"voices shown={has_voice} banner={banner}")
+                      f"voices shown={has_voice} banner={banner} "
+                      f"cta={banner_cta} {picker_how}")
             else:
                 check("voice-picker-tanpa-banner", False,
-                      "no voice entry in Options menu; clickable: "
-                      + clickable_list(nm))
+                      voice_detail or "voice picker never opened")
         else:
             check("voice-picker-tanpa-banner", False,
                   "Options button not found in reader")
