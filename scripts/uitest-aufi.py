@@ -1,11 +1,46 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v3 (run 5).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v4 (run 6).
 
 Reads pkg.txt (package written by the verdict step). Writes:
   uitest/<stage>.png, uitest/<stage>.xml, uitest/uitest.log
   uitest-summary.txt (CHECK lines), logcat-full.txt, uitest/logcat-app.txt
 Every stage is best-effort: failures are logged, never abort the run.
 Time budget: 40 minutes from script start, then go to final logcat.
+
+v4 fixes (from run 5 / RUN5-VERDICT.md):
+  (1) TRANSLATOR PICKER: the picker section only renders when the
+      Auto translation Switch is ON (run 5 diagnosis: Switch
+      checked=false, 6 swipes found nothing below; the user's 17:31
+      screenshot shows Google / Gratis visible with auto-translation
+      ON). v4 taps the Switch node by content-desc 'Auto translation'
+      (the Switch — NOT the label TextView sharing the same text),
+      re-dumps, verifies checked=true, THEN scrolls for the picker
+      options (Free (Google) / Google / Gratis (Google)). Fallback:
+      tap a 'Translator' row first if the options sit behind a
+      picker sheet.
+  (2) TRANSLATE 1 CHAPTER: no Translate button exists in the reader
+      (run 5) — translation flows through auto-translation. v4 waits
+      ~15s (x2) after opening the chapter and scores Indonesian
+      stopwords in the long body paragraphs (the sample chapter is
+      English, so Indonesian words in the body = Google translated it).
+      The TTS dialog is dismissed before each reader step.
+  (3) VOICE PICKER via Options: the reader dump has no voice nodes
+      (run 5) — v4 opens the Options button, logs every clickable
+      entry (evidence for next runs), and taps a voice entry
+      (Voice/Suara/Gadis/Ardi) if one appears. Redroid has no TTS
+      engine, so proof = picker opens + voice selected without a
+      Premium banner (no audio).
+  (4) SYNC EXECUTION: the Sync modal has no 'Sync Now' button — only
+      Agree / Not now (run 5 dump 03-sync-modal.xml). v4 taps Agree
+      and checks the app stays alive afterwards.
+  (5) Best effort: Story memory screen open (log the stored-story
+      count — a 2nd story cannot be fabricated on a fresh phone, so
+      #2 itself stays unproven) + Smooth rewrite promo tap in the
+      reader (no paywall expected — premium is patched open).
+  Kept from v3: EN-first + ID fallback labels (user decision 19:01 —
+  do NOT change the device locale); safe_back(); scroll_to_text();
+  is_reader_open(); dismiss_tts_dialog(); foreground via
+  ResumedActivity; tap Play exact.
 
 v2 fixes (from run 3 / RUN3-VERDICT.md):
   (1) ENGLISH-FIRST matching. Redroid boots en-US, so the app UI is
@@ -137,7 +172,18 @@ LANG_GONE = ["Ti\u1ebfng Vi\u1ec7t", "Espa\u00f1ol", "Portugu\u00eas",
              "\u0420\u0443\u0441\u0441\u043a\u0438\u0439", "\u4e2d\u6587",
              "\ud55c\uad6d\uc5b4"]
 SYNC_BUTTONS = ["Sync Now", "Sync", "Sinkronkan sekarang", "Sinkronkan"]
-TRANSLATOR_PICK = ["Free (Google)", "Google", "Gratis (Google)"]
+TRANSLATOR_PICK = ["Free (Google)", "Google / Gratis",
+                   "Gratis (Google)", "Google"]
+TRANSLATOR_ROW = ["Translator", "Penerjemah"]
+ID_STOPWORDS = [" yang ", " dan ", " adalah ", " dengan ", " untuk ",
+                " tidak ", " dari ", " ini ", " itu ", " saat ",
+                " ketika ", " sebuah ", " mereka ", " akan ", " sudah ",
+                " dia ", " kami ", " kita ", " dalam ", " pada ",
+                " juga ", " lalu ", " malam ", " mata ", " tangan ",
+                " suara ", " dunia ", " anak ", " orang ", " jika ",
+                " karena ", " setelah ", " sebelum ", " masih ",
+                " hanya ", " bisa ", " harus ", " aku ", " kamu ",
+                " tanpa "]
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -208,6 +254,7 @@ def parse_nodes(xml):
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
         nodes.append({"text": t, "cd": cd, "cls": n.get("class") or "",
                       "clickable": n.get("clickable") == "true",
+                      "checked": n.get("checked") == "true",
                       "x": cx, "y": cy})
     return nodes
 
@@ -324,6 +371,42 @@ def dismiss_tts_dialog(nodes):
     if not ok:
         log("TTS dialog Cancel NOT FOUND by text")
     return ok
+
+def find_switch(nodes, cd_label):
+    """Find a Switch node by content-desc (e.g. 'Auto translation').
+    The label TextView shares the same text but is not clickable —
+    only the Switch is. Returns the node or None.
+    Evidence (run 5 dump 07-translate-settings.xml): [Switch]
+    click=true checked=false cd='Auto translation'."""
+    for n in nodes:
+        if n["cd"] == cd_label and "Switch" in n["cls"] and n["x"] is not None:
+            return n
+    return None
+
+def switch_checked(nodes, cd_label):
+    """True/False if the Switch with this content-desc exists, else None."""
+    sw = find_switch(nodes, cd_label)
+    return sw["checked"] if sw is not None else None
+
+def indonesian_body_score(nodes):
+    """Count distinct Indonesian stopwords in long body paragraphs.
+    The sample chapter is English; Indonesian words in the body mean
+    auto-translation (Google) actually rewrote the text. Returns
+    (distinct_stopword_count, first_long_paragraph_snippet).
+    Threshold used by the caller: >= 4 distinct stopwords."""
+    body = []
+    for n in nodes:
+        t = n["text"] or ""
+        if len(t) > 80:
+            body.append(t)
+    joined = " " + " ".join(body).lower() + " "
+    joined = re.sub(r"[^a-z ]", " ", joined)
+    found = set()
+    for w in ID_STOPWORDS:
+        if w in joined:
+            found.add(w.strip())
+    snippet = body[0][:200] if body else ""
+    return len(found), snippet
 
 def pid_alive():
     out = adb("shell", "pidof", PKG)
@@ -443,7 +526,7 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v3 start pkg={PKG}")
+    log(f"uitest v4 start pkg={PKG}")
 
     # ---------- Stage 0: home after launch ----------
     ensure_foreground()
@@ -558,18 +641,26 @@ def main():
             n3 = parse_nodes(xml3)
             log("SYNC-MODAL texts: " + " | ".join(all_texts(n3)))
             log("SYNC-MODAL clickable: " + clickable_list(n3))
+            # v4 (run 5 diagnosis): this modal has NO 'Sync Now' button
+            # — only Agree / Not now (dump 03-sync-modal.xml). Tap Agree
+            # to actually EXECUTE the sync consent, then check the app
+            # stays alive (the sync itself needs Google auth, which is
+            # stubbed out — what is proven here is no crash on Agree).
             tapped = False
-            for cand in SYNC_BUTTONS:
-                if tap_text(n3, cand, exact=True):
-                    tapped = True
-                    break
-            if not tapped:
-                log("SYNC button not found by text; modal left open")
+            agree = find_tap(n3, "Agree", exact=True)
+            if agree is not None:
+                tap_node(agree)
+                tapped = True
+                log("TAP Agree in Sync modal")
+            else:
+                log("Agree button NOT FOUND in Sync modal")
             sleep(3)
             xml4 = dump("04-sync-after")
             shot("04-sync-after")
+            n4 = parse_nodes(xml4)
+            log("SYNC-AFTER texts: " + " | ".join(all_texts(n4)[:160]))
             alive, _ = pid_alive()
-            check("sync-modal-tanpa-crash", alive, f"sync tapped={tapped}")
+            check("sync-modal-tanpa-crash", alive, f"agree tapped={tapped}")
             safe_back()
         else:
             check("sync-modal-tanpa-crash", False,
@@ -620,14 +711,52 @@ def main():
             shot("07-translate-settings")
             n7 = parse_nodes(xml7)
             log("TRANSLATE-SETTINGS texts: " + " | ".join(all_texts(n7)))
-            # v3: the translator picker (Free (Google) vs Gemini) is
-            # BELOW the fold — run 4 dump 07 shows only Auto translation
-            # / Smooth rewrite / Story memory. Scroll until an option
-            # is visible, then tap it (substring: the option row's exact
-            # text/cd was never dumped — it lives below the fold).
+            # v4 (run 5 diagnosis): the translator picker section is
+            # only rendered when Auto translation is ON (run 5 dump:
+            # Switch checked=false, 6 swipes found nothing below; the
+            # user's 17:31 screenshot shows Google / Gratis visible
+            # with auto-translation ON). Turn the Switch ON first —
+            # tap the Switch node by content-desc, NOT the label
+            # TextView sharing the same text — re-dump, verify
+            # checked=true.
+            auto_on = switch_checked(n7, "Auto translation")
+            log(f"Auto translation switch checked={auto_on}")
+            if auto_on is False:
+                sw = find_switch(n7, "Auto translation")
+                if sw is not None:
+                    tap_node(sw)
+                    sleep(2)
+                    xml7a = dump("07a-auto-on")
+                    shot("07a-auto-on")
+                    n7a = parse_nodes(xml7a)
+                    auto_on = switch_checked(n7a, "Auto translation")
+                    log(f"Auto translation after tap checked={auto_on}")
+                    log("AUTO-ON texts: " + " | ".join(all_texts(n7a)))
+                    n7 = n7a
+                else:
+                    log("Auto translation Switch node NOT FOUND")
+            # The translator picker (Free (Google) vs Gemini) lives
+            # below the fold once ON — scroll until an option is
+            # visible, then tap it.
             n7s, pick_hit = scroll_to_text(TRANSLATOR_PICK, max_swipes=6,
                                            dump_name="07b-translate-scroll",
                                            substr=True)
+            if pick_hit is None:
+                # Fallback: the options may sit behind a picker sheet
+                # opened from a 'Translator' row. Try that row, then
+                # search once more.
+                row = find_tap(n7s, "Translator", exact=False)
+                if row is None:
+                    row = find_tap(n7s, "Penerjemah", exact=False)
+                if row is not None:
+                    log("translator row found - tapping to open picker sheet")
+                    tap_node(row)
+                    sleep(2)
+                    xml7c = dump("07c-translator-sheet")
+                    shot("07c-translator-sheet")
+                    n7s, pick_hit = scroll_to_text(
+                        TRANSLATOR_PICK, max_swipes=3,
+                        dump_name="07c-translator-sheet", substr=True)
             shot("07b-translate-scroll")
             log("TRANSLATE-SCROLL texts: " + " | ".join(all_texts(n7s)))
             sel = False
@@ -643,11 +772,35 @@ def main():
             still_there, _ = has_any(n8, TRANSLATOR_PICK, substr=True)
             check("pilih-penerjemah-google",
                   bool(sel and alive and still_there),
-                  f"tapped={hit}; Google option still on screen={still_there}")
+                  f"auto_on={auto_on} tapped={hit}; Google option still on screen={still_there}")
+            # Best effort: open the Story memory screen (button on this
+            # screen) and log how many stories are stored. A 2nd story
+            # cannot be fabricated on a fresh phone, so story-memory #2
+            # itself stays unproven — this only proves the screen opens
+            # without crash.
+            if budget_left():
+                sm = find_tap(n8, "Story memory", exact=False)
+                if sm is not None:
+                    tap_node(sm)
+                    sleep(2)
+                    xml8b = dump("08b-story-memory")
+                    shot("08b-story-memory")
+                    n8b2 = parse_nodes(xml8b)
+                    log("STORY-MEMORY texts: " + " | ".join(all_texts(n8b2)))
+                    alive2, _ = pid_alive()
+                    check("story-memory-layar-terbuka", bool(alive2),
+                          "screen opened; stored-story count in dump text above")
+                    safe_back()
+                    sleep(1)
+                else:
+                    check("story-memory-layar-terbuka", False,
+                          "Story memory button not found on Translate screen")
             safe_back()
         else:
             check("pilih-penerjemah-google", False,
                   "row 'AI Translation Settings' not found")
+            check("story-memory-layar-terbuka", False,
+                  "Translate settings never opened")
         safe_back()
 
     # ---------- Stage 7: buka bab via kartu contoh di Beranda ----------
@@ -698,18 +851,48 @@ def main():
             check("buka-bab-tanpa-crash", False,
                   "sample card not found on Home (no Shadow Slave / LotM card)")
 
-    # ---------- Stage 7b: putar + terjemah + voice picker (best effort) ----------
+    # ---------- Stage 7b: terjemah (observasi) + putar + rewrite + voice picker ----------
     if chapter_opened and budget_left():
+        ensure_foreground()
+        # (a) TRANSLATE OBSERVATION: there is NO Translate button in the
+        # reader (run 5 diagnosis) — translation flows through
+        # auto-translation, which stage 6 turned ON with Google as the
+        # translator. Dismiss the TTS dialog first so it does not cover
+        # the reader, then wait for the network translation and score
+        # Indonesian stopwords in the long body paragraphs (the sample
+        # chapter is English — Indonesian words in the body mean Google
+        # translated it). Two attempts, 15s each.
+        xmlc0 = dump("15-translate-wait")
+        nc0 = parse_nodes(xmlc0)
+        dismiss_tts_dialog(nc0)
+        translated = False
+        score = 0
+        snippet = ""
+        for attempt in range(2):
+            sleep(15)
+            xmlt = dump(f"15a-translate-check{attempt}")
+            shot(f"15a-translate-check{attempt}")
+            nt = parse_nodes(xmlt)
+            dismiss_tts_dialog(nt)
+            score, snippet = indonesian_body_score(nt)
+            log(f"translate check attempt {attempt}: id_score={score} "
+                f"snippet={snippet[:200]!r}")
+            if score >= 4:
+                translated = True
+                break
+        alive, _ = pid_alive()
+        check("bab-terjemah-google", bool(translated and alive),
+              f"id_score={score} snippet={snippet[:120]!r}")
+        # (b) PLAY: tap the exact "Play" control, then wait.
+        # v3: "Expand player" also contains "play" and sorts BEFORE the
+        # Play button in document order — substring matching would tap
+        # the wrong control. Exact match first, substring fallback.
         ensure_foreground()
         xmlc = dump("15-player")
         shot("15-player")
         nc = parse_nodes(xmlc)
         log("PLAYER texts: " + " | ".join(all_texts(nc)[:160]))
         log("PLAYER clickable: " + clickable_list(nc))
-        # Play: tap the exact "Play" control (content-desc/text), then wait.
-        # v3: "Expand player" also contains "play" and sorts BEFORE the
-        # Play button in document order — substring matching would tap
-        # the wrong control. Exact match first, substring fallback.
         played = False
         for n in nc:
             if n["x"] is not None and (n["text"] == "Play" or n["cd"] == "Play"):
@@ -728,53 +911,89 @@ def main():
         shot("15b-player-after-play")
         np_ = parse_nodes(xmlp)
         log("PLAYER-AFTER-PLAY texts: " + " | ".join(all_texts(np_)[:160]))
+        dismiss_tts_dialog(np_)
         alive, _ = pid_alive()
         check("bab-putar-tanpa-crash", bool(alive),
               f"play tapped={played}; app alive after play")
-        # Translate: look for a translate control on the chapter screen.
-        translated = False
-        for cand in ["Translate", "Terjemahkan"]:
-            if tap_text(np_, cand, exact=True):
-                translated = True
-                break
-        if translated:
-            sleep(10)
-            xmlt = dump("15c-translate")
-            shot("15c-translate")
-            nt = parse_nodes(xmlt)
-            log("TRANSLATE texts: " + " | ".join(all_texts(nt)[:160]))
-        alive, _ = pid_alive()
-        check("bab-terjemah-google", bool(translated and alive),
-              f"translate tapped={translated}; app alive after")
-        # Voice picker: look for a voice selector (voice name / Voice row).
-        voice_opened = False
-        for n in np_:
-            hay = (n["text"] + " " + n["cd"])
-            if n["x"] is not None and n["clickable"] and any(
-                    v in hay for v in ["Gadis", "Ardi", "Voice", "Suara"]):
-                tap_node(n)
-                voice_opened = True
-                break
-        if voice_opened:
-            sleep(2)
-            xmlv = dump("15d-voice-picker")
-            shot("15d-voice-picker")
-            nv = parse_nodes(xmlv)
-            log("VOICE-PICKER texts: " + " | ".join(all_texts(nv)[:160]))
-            has_voice = any(has_text(nv, v) for v in
-                            ["Gadis", "Ardi", "Google", "Device", "TikTok"])
-            banner = any(has_text(nv, b) for b in
+        # (c) REWRITE PROMO (best effort): the reader shows a
+        # "New: Smooth rewrite with AI" promo button. Tap it and check
+        # the app stays alive with no Premium/Upgrade banner (premium
+        # is patched open, so the rewrite flow should not paywall).
+        ensure_foreground()
+        xmlr = dump("15c-rewrite-check")
+        nr = parse_nodes(xmlr)
+        promo = find_tap(nr, "Smooth rewrite", exact=False)
+        if promo is not None:
+            tap_node(promo)
+            sleep(3)
+            xmlr2 = dump("15c-rewrite-open")
+            shot("15c-rewrite-open")
+            nr2 = parse_nodes(xmlr2)
+            log("REWRITE-OPEN texts: " + " | ".join(all_texts(nr2)[:160]))
+            banner = any(has_text(nr2, b) for b in
                          ["Premium", "Upgrade", "Go Premium"])
             alive, _ = pid_alive()
-            check("voice-picker-tanpa-banner",
-                  bool(has_voice and not banner and alive),
-                  f"voices shown={has_voice} banner={banner}")
+            check("rewrite-promo-tanpa-paywall", bool(alive and not banner),
+                  f"banner={banner}; app alive={alive}")
+            safe_back()
+            sleep(1)
+        else:
+            check("rewrite-promo-tanpa-paywall", False,
+                  "Smooth rewrite promo button not found in reader")
+        # (d) VOICE PICKER via Options: the reader dump has no voice
+        # nodes (run 5 diagnosis) — the entry point is most likely
+        # behind the Options button (or the expanded player). Open
+        # Options, log every clickable entry (evidence for next runs),
+        # then tap a voice entry if one appears. Redroid has no TTS
+        # engine, so proof = picker opens + a voice is selectable
+        # without a Premium banner (no audio).
+        ensure_foreground()
+        xmlo = dump("15d-options-check")
+        no = parse_nodes(xmlo)
+        dismiss_tts_dialog(no)
+        opt = find_tap(no, "Options", exact=True)
+        if opt is not None:
+            tap_node(opt)
+            sleep(2)
+            xmlm = dump("15d-options-menu")
+            shot("15d-options-menu")
+            nm = parse_nodes(xmlm)
+            log("OPTIONS-MENU texts: " + " | ".join(all_texts(nm)))
+            log("OPTIONS-MENU clickable: " + clickable_list(nm))
+            voice_opened = False
+            for cand in ["Voice", "Suara", "Gadis", "Ardi"]:
+                n_voice = find_tap(nm, cand, exact=False)
+                if n_voice is not None:
+                    tap_node(n_voice)
+                    voice_opened = True
+                    log(f"voice entry tapped via {cand!r}")
+                    break
+            if voice_opened:
+                sleep(2)
+                xmlv = dump("15e-voice-picker")
+                shot("15e-voice-picker")
+                nv = parse_nodes(xmlv)
+                log("VOICE-PICKER texts: " + " | ".join(all_texts(nv)[:160]))
+                dismiss_tts_dialog(nv)
+                has_voice = any(has_text(nv, v) for v in
+                                ["Gadis", "Ardi", "Google", "Device", "TikTok"])
+                banner = any(has_text(nv, b) for b in
+                             ["Premium", "Upgrade", "Go Premium"])
+                alive, _ = pid_alive()
+                check("voice-picker-tanpa-banner",
+                      bool(has_voice and not banner and alive),
+                      f"voices shown={has_voice} banner={banner}")
+            else:
+                check("voice-picker-tanpa-banner", False,
+                      "no voice entry in Options menu; clickable: "
+                      + clickable_list(nm))
         else:
             check("voice-picker-tanpa-banner", False,
-                  "no voice selector found on player screen (best effort)")
+                  "Options button not found in reader")
     elif budget_left():
-        check("bab-putar-tanpa-crash", False, "chapter never opened")
         check("bab-terjemah-google", False, "chapter never opened")
+        check("bab-putar-tanpa-crash", False, "chapter never opened")
+        check("rewrite-promo-tanpa-paywall", False, "chapter never opened")
         check("voice-picker-tanpa-banner", False, "chapter never opened")
 
     # ---------- Stage 8: final logcat + summary ----------
