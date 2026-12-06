@@ -1,5 +1,60 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v6 (run 8).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v7 (run 9).
+
+v7 fixes (from run 8 / RUN8-VERDICT.md):
+  (1) ENFORCE translate TARGET = Bahasa Indonesia BEFORE Apply (the
+      key fix for run 9). Run 8 proved the target defaults to English
+      on the en-US Redroid (dump 08e: Button cd 'English' in the
+      'Translate to' row, bounds [66,514][654,610], centre (360,562))
+      — so translating the English sample chapter was a no-op
+      (id_score=0, 0 translate lines in logcat, dumps byte-identical
+      md5 b0e43a0e...). After Auto ON + Google selected, v7 taps that
+      Button, picks 'Bahasa Indonesia' / 'Indonesian' in the language
+      picker that opens, verifies the row value changed English ->
+      Indonesian, and ONLY THEN taps Apply; the re-open verification
+      now requires target=Indonesian too (target + Auto ON + Google
+      selected). If the picker never opens or has no Bahasa Indonesia
+      entry, that is an APP finding (recorded with the dump as
+      evidence), not a script artefact.
+  (2) TRANSLATE 1 CHAPTER via Google (TARGET UTAMA run 9): after (1)
+      is saved, open the chapter and watch the text turn Indonesian
+      (stopword score >= 4, 2x 15s checks as before). If still
+      English, v7 reads the app logcat FIRST (translate/gtx lines +
+      error lines) before concluding — run 8 showed 0 translate
+      lines means no-op, not a network failure.
+  (3) INDONESIAN VOICE PICKER: after (1), open the expanded player
+      -> Voice -> the list should hold Indonesian voices (Gadis /
+      Ardi / Google Indonesia / Device / TikTok — the picker is
+      filtered by language context; run 8 with English context
+      listed 6 Edge English voices, no blocking CTA). v7 taps ONE
+      voice and proves it is selected (RadioButton selected=true)
+      without a paywall. Check redefined: picker open + voices
+      listed + no blocking CTA + one voice selected — the Indonesian
+      NAME is NOT required when the picker context is still English
+      (the context is recorded from the dump). Bonus: if the picker
+      header is still English while the target is Indonesian, v7
+      tries the picker's own 'Change language' button once.
+  (4) Try the 'AI Translation' Button in the expanded player
+      @ (139,1098) (run 8 dump 15f: clickable, never tried) — a
+      possible per-chapter translate trigger. Tapped AFTER the voice
+      picker check is banked, so a navigation surprise cannot
+      cascade into the voice result; the outcome (screen / sheet /
+      direct translation / nothing) is logged.
+  (5) BONUS when navigation allows: open the EPUB "The Happy Prince
+      and Other Tales" in the Library (3 chapters); 'Save URL' from
+      the reader Options menu. 'Buat Audio' / 'Create Audio' location
+      is unknown (no such text in ANY run-8 dump) — logged search
+      only, never forced. Anything NOT TESTED is recorded honestly
+      with its reason.
+  Kept from v3-v6: EN-first + ID fallback labels (user decision
+  19:01 — do NOT change the device locale); safe_back();
+  scroll_to_text(); tap_node_safe (refuses taps in the nav-bar zone
+  y >= 1184, swipes up first); is_reader_open();
+  dismiss_tts_dialog(); foreground via ResumedActivity; tap Play
+  exact; stage 6 order (Apply FIRST while on the Translate screen,
+  Story memory LAST as content); blocking_paywall rule (a 'Premium'
+  tag next to a feature label is NOT a paywall — only a blocking
+  sheet/dialog CTA counts); persist_how measured values.
 
 v6 fixes (from run 7 / RUN7-VERDICT.md):
   (1) APPLY FIRST, STORY MEMORY LAST (stage 6 reorder). Run 7 biang:
@@ -268,6 +323,15 @@ SYNC_BUTTONS = ["Sync Now", "Sync", "Sinkronkan sekarang", "Sinkronkan"]
 TRANSLATOR_PICK = ["Free (Google)", "Google / Gratis",
                    "Gratis (Google)", "Google"]
 TRANSLATOR_ROW = ["Translator", "Penerjemah"]
+# v7 (run 8): the 'Translate to' row value is a Button whose
+# content-desc IS the current target language ('English' in run 8
+# dump 08e, [66,514][654,610]). Language names the pickers can show.
+TARGET_LANG_PICK = ["Bahasa Indonesia", "Indonesian"]
+LANG_NAMES = ["English", "Bahasa Indonesia", "Indonesian",
+              "Bahasa Inggris"]
+# Indonesian voice names (the picker is language-filtered; run 8 with
+# English context listed only Edge English voices).
+ID_VOICE_NAMES = ["Gadis", "Ardi"]
 ID_STOPWORDS = [" yang ", " dan ", " adalah ", " dengan ", " untuk ",
                 " tidak ", " dari ", " ini ", " itu ", " saat ",
                 " ketika ", " sebuah ", " mereka ", " akan ", " sudah ",
@@ -342,6 +406,7 @@ def parse_nodes(xml):
         b = n.get("bounds") or ""
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b)
         cx = cy = None
+        x1 = y1 = x2 = y2 = None
         if m:
             x1, y1, x2, y2 = map(int, m.groups())
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
@@ -349,7 +414,8 @@ def parse_nodes(xml):
                       "clickable": n.get("clickable") == "true",
                       "checked": n.get("checked") == "true",
                       "selected": n.get("selected") == "true",
-                      "x": cx, "y": cy})
+                      "x": cx, "y": cy, "x1": x1, "y1": y1,
+                      "x2": x2, "y2": y2})
     return nodes
 
 def all_texts(nodes):
@@ -421,6 +487,20 @@ def tap_node(n):
         return False
     adb("shell", "input", "tap", n["x"], n["y"])
     log(f"TAP node @ ({n['x']},{n['y']}) text={n['text']!r} cd={n['cd']!r}")
+    return True
+
+def tap_point(x, y, label=""):
+    """Tap raw coordinates — for targets whose node CENTRE is unsafe
+    even though the node itself is fine (v7: the Library EPUB card
+    ViewGroup [34,258][686,444] has nested 'Chapters' [350,258] and
+    'Delete' [518,258] buttons, so the card centre (360,351) would
+    hit 'Chapters'; tap the card's left part instead). Same
+    nav-bar-zone refusal as tap_node()."""
+    if y is not None and y >= NAV_BAR_TOP:
+        log(f"REFUSE tap_point @ ({x},{y}) {label!r} — in nav-bar zone")
+        return False
+    adb("shell", "input", "tap", x, y)
+    log(f"TAP point @ ({x},{y}) {label!r}")
     return True
 
 def tap_any(nodes, candidates, exact=True):
@@ -515,6 +595,80 @@ def radio_selected(nodes, name):
         if "RadioButton" in n["cls"] and (n["cd"] or "").startswith(name):
             return n["selected"]
     return None
+
+def find_translate_to_button(nodes):
+    """The 'Translate to' row value: a Button whose content-desc IS
+    the current target language ('English' in run 8 dump 08e, bounds
+    [66,514][654,610], centre (360,562)). Located via the 'Translate
+    to' label above it, so it works whatever the current value is.
+    Returns the Button node or None. v7 (run 8 Diagnosis 1)."""
+    label = None
+    for n in nodes:
+        if n["text"] in ("Translate to", "Terjemahkan ke"):
+            label = n
+            break
+    if label is not None and label["y"] is not None:
+        cands = [n for n in nodes
+                 if n["cls"] == "android.widget.Button" and n["clickable"]
+                 and n["y"] is not None
+                 and label["y"] < n["y"] < label["y"] + 200]
+        if cands:
+            cands.sort(key=lambda n: n["y"])
+            return cands[0]
+    # Fallback: a clickable Button whose cd is a known language name.
+    for n in nodes:
+        if (n["cls"] == "android.widget.Button" and n["clickable"]
+                and n["cd"] in LANG_NAMES):
+            return n
+    return None
+
+def translate_target_value(nodes):
+    """Current 'Translate to' value (the Button's content-desc), or
+    None when the row is not on screen. v7."""
+    b = find_translate_to_button(nodes)
+    return b["cd"] if b is not None else None
+
+def voice_radio_buttons(nodes):
+    """Voice entries in the voice picker: RadioButtons whose
+    content-desc looks like 'Name, Female · US'. Returns a list of
+    (name, node). Evidence run 8 dump 15g: 6 such RadioButtons."""
+    out = []
+    for n in nodes:
+        if "RadioButton" in n["cls"] and n["cd"] and "," in n["cd"]:
+            out.append((n["cd"].split(",")[0].strip(), n))
+    return out
+
+def first_voice_node(nodes):
+    """First voice RadioButton node in the picker, or None (refind
+    closure for tap_node_safe)."""
+    v = voice_radio_buttons(nodes)
+    return v[0][1] if v else None
+
+def picker_language(nodes):
+    """Language label inside the voice picker (the TextView next to
+    the 'Change language' button). Evidence run 8 dump 15g: TextView
+    'English' at [540,332][632,368]. Returns the label or '?'."""
+    for n in nodes:
+        if (n["text"] in LANG_NAMES
+                and n["cls"] == "android.widget.TextView"):
+            return n["text"]
+    return "?"
+
+def logcat_app_lines(keywords, max_lines=20):
+    """Logcat lines from OUR pid containing any keyword
+    (case-insensitive), truncated. Used to diagnose a translate
+    no-op BEFORE concluding (run 8: 0 translate lines = no-op, not a
+    network failure). v7."""
+    alive, pid = pid_alive()
+    if not pid:
+        return []
+    out = adb("shell", "logcat", "-d", "--pid", pid)
+    hits = []
+    for line in (out or "").splitlines():
+        low = line.lower()
+        if any(k.lower() in low for k in keywords):
+            hits.append(line.strip()[:300])
+    return hits[:max_lines]
 
 def is_launcher_dump(nodes):
     """True when the dump shows the system launcher, not our app.
@@ -784,7 +938,9 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v6 start pkg={PKG}")
+    log(f"uitest v7 start pkg={PKG}")
+    # v7: translate target, set in stage 6 (None = stage 6 never ran).
+    translate_target = None
 
     # ---------- Stage 0: home after launch ----------
     ensure_foreground()
@@ -955,6 +1111,57 @@ def main():
         lib_nodes = parse_nodes(xml6)
         log("LIBRARY texts: " + " | ".join(all_texts(lib_nodes)))
         log("LIBRARY clickable: " + clickable_list(lib_nodes))
+        # v7 (run 8): the Library holds a sample EPUB "The Happy
+        # Prince and Other Tales" (3 chapters). Tap the CARD body —
+        # the nested 'Chapters' [350,258][518,444] and 'Delete'
+        # [518,258][686,444] buttons occupy x>=350 of the card, so
+        # the card centre (360,351) would hit 'Chapters'; tap the
+        # card's left part (x1+90) instead. Bounded: return to a tab
+        # screen afterwards so stage 6 navigation is not derailed.
+        epub = find_tap(lib_nodes, "The Happy Prince and Other Tales",
+                        exact=False)
+        if epub is not None and epub["x1"] is not None:
+            tap_point(epub["x1"] + 90, epub["y"], "EPUB card left")
+            sleep(3)
+            xml6b = dump("06b-epub")
+            shot("06b-epub")
+            n6b = parse_nodes(xml6b)
+            log("EPUB texts: " + " | ".join(all_texts(n6b)[:160]))
+            # 'Buat Audio' / 'Create Audio' location is unknown (no
+            # such text in ANY run-8 dump) — logged search only.
+            for cand in ["Buat Audio", "Create Audio", "Create audio"]:
+                if has_text(n6b, cand, exact=False):
+                    log(f"Buat Audio FOUND on EPUB screen: {cand!r}")
+            opened = (has_text(n6b, "The Happy Prince", exact=False)
+                      and (is_reader_open(n6b)
+                           or any(re.search(r"Chapter\s*\d", t)
+                                  for t in all_texts(n6b))
+                           or (not has_text(n6b, "Stories", exact=True)
+                               and not has_text(n6b, "History",
+                                                exact=True))))
+            alive6, _ = pid_alive()
+            check("epub-happy-prince", bool(opened and alive6),
+                  "book opened (chapter list / reader)" if opened else
+                  "tap did not open the book; dump still shows Library")
+            xml6r = dump("06c-epub-back")
+            n6r = parse_nodes(xml6r)
+            if not on_tab_screen(n6r):
+                tap_header_back(n6r)
+                sleep(2)
+                go_tab(NAV_LIBRARY)
+                sleep(1)
+                xml6r = dump("06c-epub-back2")
+                n6r = parse_nodes(xml6r)
+            if not on_tab_screen(n6r):
+                go_tab(NAV_HOME)
+                sleep(1)
+                xml6r = dump("06c-epub-back3")
+                n6r = parse_nodes(xml6r)
+            log(f"EPUB return: on_tab_screen={on_tab_screen(n6r)} "
+                f"home={is_home_screen(n6r)}")
+        else:
+            check("epub-happy-prince", False,
+                  "EPUB entry not found in Library")
 
     # ---------- Stage 6: Pengaturan Terjemahan AI (pilih Google, tanpa key) ----------
     if budget_left():
@@ -1045,6 +1252,105 @@ def main():
             log(f"RadioButton selected: Google={google_selected} "
                 f"Gemini={gemini_selected}")
             alive, _ = pid_alive()
+            # v7 (run 8 Diagnosis 1): ENFORCE the translate TARGET =
+            # Bahasa Indonesia BEFORE Apply. Run 8 proved the target
+            # defaults to English on the en-US Redroid (dump 08e:
+            # Button cd 'English' @ (360,562)), so translating the
+            # English sample chapter was a no-op (id_score=0, 0
+            # translate lines in logcat, dumps byte-identical). Tap
+            # the 'Translate to' Button -> pick Bahasa Indonesia /
+            # Indonesian in the picker that opens -> verify the row
+            # value changed -> only THEN Apply. If the picker never
+            # opens or has no Bahasa Indonesia entry, that is an APP
+            # finding (recorded with the dump as evidence), not a
+            # script artefact — and the run continues with the target
+            # still English (the translate check will then honestly
+            # be a no-op).
+            target_before = translate_target_value(n8)
+            target_after = target_before
+            target_note = ""
+            target_ok = False
+            tb = find_translate_to_button(n8)
+            if tb is None:
+                # The row may be scrolled off-screen after the picker
+                # scroll — swipe back to the top and retry once.
+                swipe_down()
+                sleep(1)
+                xml8t = dump("08t-top")
+                n8t = parse_nodes(xml8t)
+                tb = find_translate_to_button(n8t)
+                if tb is not None:
+                    n8 = n8t
+            if tb is not None:
+                log(f"Translate to button: cd={tb['cd']!r} "
+                    f"@ ({tb['x']},{tb['y']})")
+                if tap_node(tb):
+                    sleep(2)
+                    xml8p = dump("08t-lang-picker")
+                    shot("08t-lang-picker")
+                    n8p = parse_nodes(xml8p)
+                    log("LANG-PICKER texts: "
+                        + " | ".join(all_texts(n8p)[:120]))
+                    n8p2, lang_hit = scroll_to_text(
+                        TARGET_LANG_PICK, max_swipes=6,
+                        dump_name="08t-lang-picker-scroll", substr=False)
+                    if lang_hit:
+                        ln = find_tap(n8p2, lang_hit, exact=False)
+                        if ln is not None:
+                            picked = tap_node_safe(
+                                ln,
+                                lambda ns: find_tap(ns, lang_hit,
+                                                    exact=False),
+                                "08t-lang-picker-scroll")
+                            sleep(2)
+                            xml8q = dump("08t-after-target")
+                            shot("08t-after-target")
+                            n8q = parse_nodes(xml8q)
+                            # The pick may have opened a full-screen
+                            # list — if we are no longer on the
+                            # Translate screen, back out once.
+                            if not (has_text(n8q, "Auto translation",
+                                            exact=False)
+                                    or has_text(n8q, "Translate to",
+                                                exact=False)):
+                                tap_header_back(n8q)
+                                sleep(2)
+                                xml8q = dump("08t-after-target2")
+                                n8q = parse_nodes(xml8q)
+                            target_after = translate_target_value(n8q)
+                            if target_after is None:
+                                swipe_down()
+                                sleep(1)
+                                xml8q = dump("08t-after-target3")
+                                n8q = parse_nodes(xml8q)
+                                target_after = translate_target_value(n8q)
+                            log(f"target after pick: {target_after!r} "
+                                f"(was {target_before!r})")
+                            target_ok = target_after in (
+                                "Bahasa Indonesia", "Indonesian")
+                            target_note = (f"picked {lang_hit!r} -> "
+                                           f"target={target_after!r}")
+                            n8 = n8q
+                        else:
+                            target_note = (f"language row {lang_hit!r} "
+                                           "found but tap node missing")
+                    else:
+                        target_note = ("language picker opened but no "
+                                       "'Bahasa Indonesia'/'Indonesian' "
+                                       "entry after scrolling — APP "
+                                       "FINDING; see 08t-lang-picker dumps")
+                        log(target_note)
+                else:
+                    target_note = ("Translate to button tap REFUSED "
+                                   "(nav-bar zone)")
+            else:
+                target_note = ("'Translate to' button NOT FOUND on "
+                               "Translate screen — APP FINDING; see dump 08")
+                log(target_note)
+            translate_target = target_after
+            check("target-bahasa-indonesia", bool(target_ok),
+                  f"before={target_before!r} after={target_after!r} "
+                  f"({target_note})")
             # v6 (run 7 lesson): APPLY FIRST, STORY MEMORY LAST.
             # Run 7 biang: Story memory was tapped first, then header
             # back left the Translate screen BEFORE Apply was looked
@@ -1095,12 +1401,18 @@ def main():
                         n8e = parse_nodes(xml8e)
                         auto2 = switch_checked(n8e, "Auto translation")
                         goog2 = radio_selected(n8e, "Google")
+                        # v7: the re-open must ALSO show the target
+                        # still Indonesian (persisted via Apply).
+                        target2 = translate_target_value(n8e)
                         log(f"re-opened settings: auto={auto2} "
-                            f"Google selected={goog2}")
-                        persisted = bool(auto2 and goog2)
+                            f"Google selected={goog2} target={target2!r}")
+                        persisted = bool(auto2 and goog2 and target2 in (
+                            "Bahasa Indonesia", "Indonesian"))
                         persist_how = (f"screen closed by Apply + "
                                        f"re-opened: auto={auto2} "
-                                       f"Google selected={goog2}")
+                                       f"Google selected={goog2} "
+                                       f"target={target2!r}")
+                        translate_target = target2
                         cur_nodes = n8e
                     else:
                         persist_how = ("screen closed by Apply but "
@@ -1113,7 +1425,8 @@ def main():
                     goog_l = radio_selected(n8d, "Google")
                     persist_how = (f"left without Apply (screen on tab "
                                    f"screen): auto={auto_l} "
-                                   f"Google selected={goog_l}")
+                                   f"Google selected={goog_l} "
+                                   f"target={target_after!r}")
                     persisted = False
                     # Not on the Translate screen anymore and Apply was
                     # never tapped — do not trust the stale n8 dump.
@@ -1121,11 +1434,17 @@ def main():
                 else:
                     apply_gone = not has_text(n8d, "Apply", exact=True)
                     goog3 = radio_selected(n8d, "Google")
-                    persisted = bool(apply_tapped and apply_gone and goog3)
+                    # v7: target must still be Indonesian here too.
+                    target3 = translate_target_value(n8d)
+                    persisted = bool(apply_tapped and apply_gone and goog3
+                                     and target3 in ("Bahasa Indonesia",
+                                                     "Indonesian"))
                     persist_how = (f"still on Translate screen: "
                                    f"Apply tapped={apply_tapped} "
                                    f"Apply gone={apply_gone} "
-                                   f"Google selected={goog3}")
+                                   f"Google selected={goog3} "
+                                   f"target={target3!r}")
+                    translate_target = target3
                     cur_nodes = n8d
                 log(f"persist check: persisted={persisted} ({persist_how})")
             check("pilih-penerjemah-google",
@@ -1133,7 +1452,7 @@ def main():
                        and persisted and alive),
                   f"auto_on={auto_on} Google selected={google_selected} "
                   f"Apply tapped={apply_tapped} persisted={persisted} "
-                  f"({persist_how})")
+                  f"target={translate_target!r} ({persist_how})")
             # v6: STORY MEMORY LAST (it lives on this screen), with a
             # nav-bar-safe tap — run 6 biang: after Auto ON the content
             # grows and the button drops to bounds [66,1176][654,1280],
@@ -1305,8 +1624,24 @@ def main():
                 translated = True
                 break
         alive, _ = pid_alive()
+        # v7: if still English, read the app logcat FIRST (run 8: 0
+        # translate lines = no-op, not a network failure) before
+        # concluding.
+        logcat_note = ""
+        if not translated:
+            tl = logcat_app_lines(["translat", "gtx", "googletranslate"])
+            el = logcat_app_lines(["FATAL", "Exception", "error"])
+            log(f"translate not observed: logcat translate lines="
+                f"{len(tl)} error lines={len(el)}")
+            for ln in tl[:5]:
+                log("  logcat-translate: " + ln)
+            for ln in el[:5]:
+                log("  logcat-error: " + ln)
+            logcat_note = (f" logcat translate={len(tl)} "
+                           f"error={len(el)}")
         check("bab-terjemah-google", bool(translated and alive),
-              f"id_score={score} snippet={snippet[:120]!r}")
+              f"target={translate_target!r} id_score={score} "
+              f"snippet={snippet[:120]!r}{logcat_note}")
         # (b) PLAY: tap the exact "Play" control, then wait.
         # v3: "Expand player" also contains "play" and sorts BEFORE the
         # Play button in document order — substring matching would tap
@@ -1485,20 +1820,213 @@ def main():
                     sleep(2)
                     xmlv3 = dump("15h-voice-picker-clean")
                     picker_nodes = parse_nodes(xmlv3)
-                has_voice = any(has_text(picker_nodes, v) for v in
-                                ["Gadis", "Ardi", "Google", "Device", "TikTok"])
+                # v7 (run 8 Koreksi): the picker is language-filtered
+                # — run 8 with English context listed 6 Edge English
+                # voices, no blocking CTA. The check is redefined:
+                # picker open + voices listed + no blocking CTA + ONE
+                # voice tapped and SELECTED. The Indonesian NAME is
+                # NOT required when the picker context is still
+                # English — the context is recorded from the dump.
+                picker_lang = picker_language(picker_nodes)
+                voices = voice_radio_buttons(picker_nodes)
+                voice_names = [nm for nm, _ in voices]
                 banner, banner_cta = blocking_paywall(picker_nodes)
+                lang_note = ""
+                # v7 bonus: the picker has its own 'Change language'
+                # button (run 8 dump 15g) — if its header is still
+                # English while the translate target is Indonesian,
+                # try switching the picker language once.
+                if (picker_lang == "English"
+                        and translate_target in ("Bahasa Indonesia",
+                                                 "Indonesian")):
+                    cl = find_tap(picker_nodes, "Change language",
+                                  exact=True)
+                    if cl is not None:
+                        tap_node(cl)
+                        sleep(2)
+                        xmlcl = dump("15h-voice-lang")
+                        shot("15h-voice-lang")
+                        ncl = parse_nodes(xmlcl)
+                        log("VOICE-LANG texts: "
+                            + " | ".join(all_texts(ncl)[:120]))
+                        ncl2, lang_hit = scroll_to_text(
+                            TARGET_LANG_PICK, max_swipes=4,
+                            dump_name="15h-voice-lang-scroll",
+                            substr=False)
+                        if lang_hit:
+                            ln = find_tap(ncl2, lang_hit, exact=False)
+                            if ln is not None and tap_node_safe(
+                                    ln,
+                                    lambda ns: find_tap(ns, lang_hit,
+                                                        exact=False),
+                                    "15h-voice-lang-scroll"):
+                                sleep(2)
+                                xmlv2 = dump("15h-voice-picker2")
+                                shot("15h-voice-picker2")
+                                picker_nodes = parse_nodes(xmlv2)
+                                picker_lang = picker_language(picker_nodes)
+                                voices = voice_radio_buttons(picker_nodes)
+                                voice_names = [nm for nm, _ in voices]
+                                banner, banner_cta = blocking_paywall(
+                                    picker_nodes)
+                                lang_note = (f"Change language -> "
+                                             f"{lang_hit!r}; picker now "
+                                             f"lang={picker_lang!r} "
+                                             f"voices={voice_names}")
+                            else:
+                                lang_note = (f"language row {lang_hit!r} "
+                                             "found but not tapped")
+                        else:
+                            lang_note = ("Change language opened but no "
+                                         "'Bahasa Indonesia'/'Indonesian' "
+                                         "entry")
+                        log("voice Change language: " + lang_note)
+                    else:
+                        lang_note = "no 'Change language' button in picker"
+                voices_id = [nm for nm in voice_names
+                             if nm in ID_VOICE_NAMES
+                             or "Indonesia" in nm or "TikTok" in nm
+                             or "Device" in nm or "Google" in nm]
+                # v7: tap ONE voice and prove it is SELECTED
+                # (RadioButton selected=true) without a paywall.
+                selected_name = None
+                selected_ok = False
+                banner2, cta2 = banner, banner_cta
+                if voices:
+                    vname, vnode = voices[0]
+                    if tap_node_safe(vnode, first_voice_node,
+                                     "15i-voice-select-scroll"):
+                        selected_name = vname
+                        sleep(2)
+                        xmlvs = dump("15i-voice-selected")
+                        shot("15i-voice-selected")
+                        nvs = parse_nodes(xmlvs)
+                        log("VOICE-SELECTED texts: "
+                            + " | ".join(all_texts(nvs)[:160]))
+                        for n in nvs:
+                            if ("RadioButton" in n["cls"]
+                                    and n["cd"] == vnode["cd"]):
+                                selected_ok = bool(n["selected"])
+                                break
+                        banner2, cta2 = blocking_paywall(nvs)
+                    else:
+                        selected_name = f"{vname} (tap refused)"
                 alive, _ = pid_alive()
                 check("voice-picker-tanpa-banner",
-                      bool(has_voice and not banner and alive),
-                      f"voices shown={has_voice} banner={banner} "
-                      f"cta={banner_cta} {picker_how}")
+                      bool(voices and not banner and not banner2
+                           and selected_ok and alive),
+                      f"lang={picker_lang!r} voices={voice_names} "
+                      f"indonesian={voices_id} selected={selected_name!r}="
+                      f"{selected_ok} banner={banner}/{banner2} "
+                      f"cta={banner_cta or cta2} {picker_how} {lang_note}")
             else:
                 check("voice-picker-tanpa-banner", False,
                       voice_detail or "voice picker never opened")
         else:
             check("voice-picker-tanpa-banner", False,
                   "Options button not found in reader")
+        # (e) AI TRANSLATION button in the expanded player (v7, run 8:
+        # never tried — dump 15f: Button cd 'AI Translation' @
+        # (139,1098), next to Voice). Tapped AFTER the voice check is
+        # banked, so a navigation surprise cannot cascade into the
+        # voice result. The outcome (screen / sheet / direct
+        # translation / nothing) is logged, not assumed.
+        if budget_left():
+            ensure_foreground()
+            xmlj = dump("15j-ai-check")
+            nj = parse_nodes(xmlj)
+            dismiss_tts_dialog(nj)
+            # The voice picker may still be open (it has a 'Change
+            # language' button) — back out of it first via its Back
+            # button (run 8 dump 15g: Button cd 'Back' [16,306][104,394]).
+            if has_text(nj, "Change language", exact=True):
+                bk = find_tap(nj, "Back", exact=True)
+                if bk is not None:
+                    tap_node(bk)
+                else:
+                    safe_back()
+                sleep(2)
+                xmlj = dump("15j-ai-check2")
+                nj = parse_nodes(xmlj)
+                dismiss_tts_dialog(nj)
+            # Ensure the EXPANDED player is showing.
+            if find_tap(nj, "AI Translation", exact=True) is None:
+                expj = find_tap(nj, "Expand player", exact=True)
+                if expj is not None:
+                    tap_node(expj)
+                    sleep(2)
+                    xmlj = dump("15j-ai-expanded")
+                    nj = parse_nodes(xmlj)
+                    dismiss_tts_dialog(nj)
+            ai_btn = find_tap(nj, "AI Translation", exact=True)
+            if ai_btn is not None:
+                tap_node(ai_btn)
+                sleep(3)
+                xmlai = dump("15f-ai-translation")
+                shot("15f-ai-translation")
+                nai = parse_nodes(xmlai)
+                log("AI-TRANSLATION texts: "
+                    + " | ".join(all_texts(nai)[:160]))
+                log("AI-TRANSLATION clickable: " + clickable_list(nai))
+                banner_ai, cta_ai = blocking_paywall(nai)
+                alive_ai, _ = pid_alive()
+                if has_text(nai, "Translate & rewrite", exact=False):
+                    ai_detail = "opened Translate settings screen"
+                elif is_reader_open(nai):
+                    ai_detail = "still in reader (no visible screen change)"
+                else:
+                    ai_detail = ("screen changed: "
+                                 + " | ".join(all_texts(nai)[:8]))
+                check("ai-translation-button",
+                      bool(alive_ai and not banner_ai),
+                      f"{ai_detail}; banner={banner_ai} cta={cta_ai}")
+            else:
+                log("AI Translation probe SKIPPED: expanded player not "
+                    "reached after voice picker (no 'AI Translation' / "
+                    "'Expand player' node)")
+        # (f) SAVE URL from the reader Options menu (v7 bonus — run 8
+        # dump 15d: Button cd 'Save URL' @ (360,1114) in the Options
+        # menu). Only attempted while still in the reader (the AI
+        # Translation probe above may have navigated away).
+        if budget_left():
+            ensure_foreground()
+            xmlsu0 = dump("15i-saveurl-check")
+            nsu0 = parse_nodes(xmlsu0)
+            dismiss_tts_dialog(nsu0)
+            if is_reader_open(nsu0):
+                opt2 = find_tap(nsu0, "Options", exact=True)
+                if opt2 is not None:
+                    tap_node(opt2)
+                    sleep(2)
+                    xmlm2 = dump("15i-options2")
+                    nm2 = parse_nodes(xmlm2)
+                    log("OPTIONS2 texts: " + " | ".join(all_texts(nm2)))
+                    su = find_tap(nm2, "Save URL", exact=True)
+                    if su is not None:
+                        tap_node(su)
+                        sleep(3)
+                        xmlsu = dump("15i-save-url")
+                        shot("15i-save-url")
+                        nsu = parse_nodes(xmlsu)
+                        log("SAVE-URL texts: "
+                            + " | ".join(all_texts(nsu)[:160]))
+                        banner_su, cta_su = blocking_paywall(nsu)
+                        alive_su, _ = pid_alive()
+                        check("simpan-url",
+                              bool(alive_su and not banner_su),
+                              f"Save URL tapped; after: "
+                              f"{' | '.join(all_texts(nsu)[:6])}; "
+                              f"banner={banner_su} cta={cta_su}")
+                        safe_back()
+                        sleep(1)
+                    else:
+                        log("Save URL probe: 'Save URL' not in Options "
+                            "menu this time")
+                else:
+                    log("Save URL probe: Options button not found in reader")
+            else:
+                log("Save URL probe SKIPPED: not in reader (AI Translation "
+                    "probe may have navigated away)")
     elif budget_left() and not home_unreachable:
         check("bab-terjemah-google", False, "chapter never opened")
         check("bab-putar-tanpa-crash", False, "chapter never opened")
