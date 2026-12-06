@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v2 (run 4).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v3 (run 5).
 
 Reads pkg.txt (package written by the verdict step). Writes:
   uitest/<stage>.png, uitest/<stage>.xml, uitest/uitest.log
@@ -38,6 +38,36 @@ v2 fixes (from run 3 / RUN3-VERDICT.md):
   (4) Open a chapter via the sample card on Home ("Shadow Slave .
       Chapter 1" / "Lord of the Mysteries . Chapter 1"), NOT via a
       search path that does not exist on a fresh phone.
+
+v3 fixes (from run 4 / RUN4-VERDICT.md):
+  (1) SCROLL BEFORE TAP for rows below the fold: stage Sync (the
+      "Sync across devices" row is visible in run 4 dump 01b after one
+      swipe, but stage 3 dumped the Profile TOP without scrolling) and
+      stage translator picker (run 4 dump 07 shows only the top of
+      "Translate & rewrite"; the Google/Gratis vs Gemini options are
+      below). scroll_to_text() swipes up + re-dumps until the target
+      is visible, then taps.
+  (2) Correct "chapter open" detection: tapping the sample card opens
+      the reader DIRECTLY (run 4 dump 13: title + body text + player
+      bar). v2 wrongly required a node exactly "Chapter 1" (chapter
+      list screen). is_reader_open() = title + long body text +
+      player bar (Play/Chapter list/Next chapter/Previous chapter).
+  (3) Dismiss the "No speech voice installed" dialog (Redroid has no
+      TTS engine — not a crash) with Cancel before the play/translate/
+      picker steps, or it covers the screen (run 4 dump 13).
+  (4) Fix foreground detection: v2 foreground_pkg() returned
+      "(unknown)" 6x in run 4 (relaunch before every stage). v3 logs
+      the raw dumpsys lines and uses ResumedActivity (dumpsys activity
+      activities) as the primary comparator, mCurrentFocus/mFocusedApp
+      as fallback; relaunch ONLY when the foreground package is known
+      and different; when unknown, verify by screen content instead
+      of relaunching blindly.
+  Kept from v2: EN-first + ID fallback labels (user decision 19:01 —
+  do NOT change the device locale); safe_back() (never Back on Home);
+  open chapter via sample card; foreground check before every tap.
+  Bonus fix found while reading run 4 dumps: the Play tap in stage 7b
+  matched "Expand player" first ("play" is a substring of "player");
+  v3 taps the exact "Play" control first.
 """
 import subprocess, time, os, re, sys
 import xml.etree.ElementTree as ET
@@ -245,6 +275,56 @@ def swipe_down():
     adb("shell", "input", "swipe", 360, 400, 360, 1000, 300)
     log("SWIPE down")
 
+def scroll_to_text(candidates, max_swipes=6, dump_name="tmp-scroll",
+                   substr=False):
+    """Swipe up until any candidate label is visible on screen.
+    Returns (nodes, hit_label) — hit_label is None if not found after
+    max_swipes. The dump file ends up holding the LAST dump (with the
+    target visible when found). v3 (run 4: Sync row + translator
+    picker are below the fold; v2 dumped once without scrolling)."""
+    nodes = []
+    for i in range(max_swipes + 1):
+        xml = dump(dump_name)
+        nodes = parse_nodes(xml)
+        ok, hit = has_any(nodes, candidates, substr=substr)
+        if ok:
+            log(f"scroll_to_text: found {hit!r} after {i} swipe(s)")
+            return nodes, hit
+        if i < max_swipes:
+            swipe_up()
+            sleep(1)
+    log(f"scroll_to_text: NOT FOUND any of {candidates} after {max_swipes} swipes")
+    return nodes, None
+
+def is_reader_open(nodes):
+    """Reader open = chapter title + body text + player bar.
+    Evidence (run 4 dump 13-card-open.xml): title node
+    'Shadow Slave - Chapter 1 - 1: Nightmare Begins', body paragraphs
+    (long text nodes), player bar content-descs Close/Options/
+    Expand player/Previous chapter/Play/Next chapter/Chapter list.
+    v3: v2 wrongly required a node exactly 'Chapter 1'."""
+    texts = all_texts(nodes)
+    title = any("Chapter" in t for t in texts)
+    body = any(len(t) > 80 for t in texts)
+    player = all(
+        any(n["cd"] == c for n in nodes)
+        for c in ["Play", "Chapter list", "Next chapter", "Previous chapter"])
+    log(f"is_reader_open: title={title} body={body} player={player}")
+    return bool(title and body and player)
+
+def dismiss_tts_dialog(nodes):
+    """If the 'No speech voice installed' dialog is showing (Redroid has
+    no TTS engine — not a crash), tap Cancel so the reader is usable.
+    Evidence (run 4 dump 13): dialog title + 'Open settings'/'Cancel'
+    buttons. Returns True if a Cancel tap was made."""
+    if not has_text(nodes, "No speech voice installed"):
+        return False
+    log("TTS dialog present ('No speech voice installed') - tapping Cancel")
+    ok, _ = tap_any(nodes, ["Cancel", "Batal"], exact=True)
+    if not ok:
+        log("TTS dialog Cancel NOT FOUND by text")
+    return ok
+
 def pid_alive():
     out = adb("shell", "pidof", PKG)
     alive = bool(out.strip())
@@ -260,13 +340,39 @@ def is_home_screen(nodes):
             or has_text(nodes, "Dengarkan", exact=False))
     return bool(nav and hero)
 
+def dump_shows_app(nodes):
+    """Heuristic: the dump shows OUR app (not the launcher/another app).
+    Bottom-nav labels cover most screens; the reader has no bottom nav,
+    so player-bar content (is_reader_open) counts too."""
+    for cand in ["Home", "Library", "Profile", "Beranda", "Pustaka", "Profil"]:
+        if has_text(nodes, cand):
+            return True
+    return is_reader_open(nodes)
+
 def foreground_pkg():
-    out = adb("shell", "dumpsys", "window", "windows")
-    m = re.search(r"mCurrentFocus=Window\{[^}]*\s(\S+)/", out or "")
+    """Return the foreground package, or '' if unknown.
+    v3: v2 only parsed mCurrentFocus from `dumpsys window windows` and
+    returned '(unknown)' 6x in run 4. Now: log the RAW evidence lines
+    (so the next failure can be diagnosed from uitest.log) and try
+    ResumedActivity first (`dumpsys activity activities`), then
+    mCurrentFocus / mFocusedApp."""
+    out = adb("shell", "dumpsys", "activity", "activities")
+    for line in (out or "").splitlines():
+        if "ResumedActivity" in line or "mResumedActivity" in line:
+            log("dumpsys ResumedActivity RAW: " + line.strip()[:300])
+            m = re.search(
+                r"(?:ResumedActivity|mResumedActivity):\s*ActivityRecord\{[^}]*\s([\w.]+)/",
+                line)
+            if m:
+                return m.group(1)
+    out2 = adb("shell", "dumpsys", "window", "windows")
+    for line in (out2 or "").splitlines():
+        if "mCurrentFocus" in line or "mFocusedApp" in line:
+            log("dumpsys window RAW: " + line.strip()[:300])
+    m = re.search(r"mCurrentFocus=Window\{[^}]*\s([\w.]+)/", out2 or "")
     if m:
         return m.group(1)
-    # fallback: focused app line
-    m2 = re.search(r"mFocusedApp=.*?(\S+)/", out or "")
+    m2 = re.search(r"mFocusedApp=.*?([\w.]+)/", out2 or "")
     return m2.group(1) if m2 else ""
 
 def relaunch():
@@ -275,11 +381,26 @@ def relaunch():
     sleep(3)
 
 def ensure_foreground():
-    """Return True if the app is in the foreground (relaunch if not)."""
+    """Return True if the app is in the foreground (relaunch if not).
+    v3: relaunch ONLY when the foreground package is KNOWN and different.
+    When dumpsys yields nothing, verify by screen content instead of
+    relaunching blindly (v2 relaunched 6x on '(unknown)' in run 4)."""
     fg = foreground_pkg()
     if fg == PKG:
         return True
-    log(f"foreground is {fg or '(unknown)'}, not {PKG} -> relaunch")
+    if fg:
+        log(f"foreground is {fg}, not {PKG} -> relaunch")
+        relaunch()
+        fg2 = foreground_pkg()
+        log(f"foreground after relaunch: {fg2 or '(unknown)'}")
+        return fg2 == PKG
+    log("foreground UNKNOWN from dumpsys - verifying by screen content")
+    xml = dump("tmp-fgcheck")
+    nodes = parse_nodes(xml)
+    if dump_shows_app(nodes):
+        log("dump shows app UI - treating as foreground (no relaunch)")
+        return True
+    log("dump does not show app UI -> relaunch")
     relaunch()
     fg2 = foreground_pkg()
     log(f"foreground after relaunch: {fg2 or '(unknown)'}")
@@ -322,7 +443,7 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v2 start pkg={PKG}")
+    log(f"uitest v3 start pkg={PKG}")
 
     # ---------- Stage 0: home after launch ----------
     ensure_foreground()
@@ -423,10 +544,14 @@ def main():
     # ---------- Stage 3: Sinkronkan modal ----------
     if budget_left():
         ensure_foreground()
-        xml1s = dump("01e-profile-sync")
-        n1s = parse_nodes(xml1s)
-        if tap_any(n1s, ["Sync across devices", "Sinkronkan antarperangkat"],
-                   exact=True)[0]:
+        # v3: the Sync row is BELOW the fold on a fresh Profile screen
+        # (run 4 dump 01e shows only the top; the row appears in 01b
+        # after one swipe up). Scroll until it is visible, then tap.
+        n1s, sync_hit = scroll_to_text(
+            ["Sync across devices", "Sinkronkan antarperangkat"],
+            max_swipes=5, dump_name="01e-profile-sync")
+        shot("01e-profile-sync")
+        if sync_hit and tap_any(n1s, [sync_hit], exact=False)[0]:
             sleep(2)
             xml3 = dump("03-sync-modal")
             shot("03-sync-modal")
@@ -448,7 +573,7 @@ def main():
             safe_back()
         else:
             check("sync-modal-tanpa-crash", False,
-                  "row 'Sync across devices' not found")
+                  "row 'Sync across devices' not found after scrolling")
 
     # ---------- Stage 4: home + nav re-check ----------
     n5 = []
@@ -495,16 +620,30 @@ def main():
             shot("07-translate-settings")
             n7 = parse_nodes(xml7)
             log("TRANSLATE-SETTINGS texts: " + " | ".join(all_texts(n7)))
-            sel, hit = tap_any(n7, TRANSLATOR_PICK, exact=True)
+            # v3: the translator picker (Free (Google) vs Gemini) is
+            # BELOW the fold — run 4 dump 07 shows only Auto translation
+            # / Smooth rewrite / Story memory. Scroll until an option
+            # is visible, then tap it (substring: the option row's exact
+            # text/cd was never dumped — it lives below the fold).
+            n7s, pick_hit = scroll_to_text(TRANSLATOR_PICK, max_swipes=6,
+                                           dump_name="07b-translate-scroll",
+                                           substr=True)
+            shot("07b-translate-scroll")
+            log("TRANSLATE-SCROLL texts: " + " | ".join(all_texts(n7s)))
+            sel = False
+            hit = None
+            if pick_hit:
+                sel, hit = tap_any(n7s, [pick_hit], exact=False)
             sleep(2)
             xml8 = dump("08-translate-google")
             shot("08-translate-google")
             n8 = parse_nodes(xml8)
             log("TRANSLATE-GOOGLE texts: " + " | ".join(all_texts(n8)))
             alive, _ = pid_alive()
+            still_there, _ = has_any(n8, TRANSLATOR_PICK, substr=True)
             check("pilih-penerjemah-google",
-                  bool(sel and alive and has_text(n8, "Google")),
-                  f"tapped={hit}; screen still shows Google option")
+                  bool(sel and alive and still_there),
+                  f"tapped={hit}; Google option still on screen={still_there}")
             safe_back()
         else:
             check("pilih-penerjemah-google", False,
@@ -533,40 +672,28 @@ def main():
             n13 = parse_nodes(xml13)
             log("CARD-OPEN texts: " + " | ".join(all_texts(n13)))
             log("CARD-OPEN clickable: " + clickable_list(n13))
-            # Branch A: story screen with a chapter list -> tap Chapter 1.
-            if tap_any(n13, ["Chapter 1", "Bab 1"], exact=True)[0]:
-                sleep(4)
-                xml14 = dump("14-chapter")
-                shot("14-chapter")
-                n14 = parse_nodes(xml14)
-                log("CHAPTER texts: " + " | ".join(all_texts(n14)[:160]))
-                log("CHAPTER clickable: " + clickable_list(n14))
-                alive, _ = pid_alive()
-                chapter_opened = alive
-                check("buka-bab-tanpa-crash", alive,
-                      "chapter screen reached via sample card")
-            # Branch B: card tap filled the paste box -> look for an
-            # open/listen button and proceed; else record what happened.
-            elif has_text(n13, "novelphoenix.com", exact=False):
-                log("CARD-OPEN: link pasted into box, looking for open button")
-                opened = False
-                for cand in ["Listen", "Open", "Play", "Dengarkan", "Buka"]:
-                    if tap_text(n13, cand, exact=True):
-                        opened = True
-                        break
-                sleep(4)
-                xml14 = dump("14-chapter")
-                shot("14-chapter")
-                n14 = parse_nodes(xml14)
-                log("CHAPTER texts: " + " | ".join(all_texts(n14)[:160]))
-                alive, _ = pid_alive()
-                chapter_opened = bool(opened and alive)
-                check("buka-bab-tanpa-crash", chapter_opened,
-                      f"via paste-box open button, tapped={opened}")
-            else:
-                alive, _ = pid_alive()
-                check("buka-bab-tanpa-crash", False,
-                      "card tap did not reach a chapter screen; see 13-card-open dump")
+            # v3: tapping the sample card opens the reader DIRECTLY (no
+            # chapter-list screen in between — run 4 dump 13 proves it:
+            # chapter title + body text + player bar). v2 Branch A
+            # wrongly required a node exactly "Chapter 1".
+            chapter_opened = is_reader_open(n13)
+            if chapter_opened:
+                # v3: dismiss the "No speech voice installed" dialog
+                # (Redroid has no TTS engine — not a crash) before the
+                # play/translate/picker steps, or it covers the screen.
+                if dismiss_tts_dialog(n13):
+                    sleep(2)
+                    xml13b = dump("13b-reader")
+                    shot("13b-reader")
+                    n13b = parse_nodes(xml13b)
+                    log("READER texts: " + " | ".join(all_texts(n13b)[:160]))
+                    chapter_opened = is_reader_open(n13b)
+            alive, _ = pid_alive()
+            chapter_opened = bool(chapter_opened and alive)
+            check("buka-bab-tanpa-crash", chapter_opened,
+                  "reader open (title + body + player bar)"
+                  if chapter_opened else
+                  "card tap did not reach the reader; see 13-card-open dump")
         else:
             check("buka-bab-tanpa-crash", False,
                   "sample card not found on Home (no Shadow Slave / LotM card)")
@@ -579,14 +706,23 @@ def main():
         nc = parse_nodes(xmlc)
         log("PLAYER texts: " + " | ".join(all_texts(nc)[:160]))
         log("PLAYER clickable: " + clickable_list(nc))
-        # Play: look for a Play control (content-desc/text), then wait.
+        # Play: tap the exact "Play" control (content-desc/text), then wait.
+        # v3: "Expand player" also contains "play" and sorts BEFORE the
+        # Play button in document order — substring matching would tap
+        # the wrong control. Exact match first, substring fallback.
         played = False
         for n in nc:
-            hay = (n["text"] + " " + n["cd"]).lower()
-            if n["x"] is not None and ("play" in hay or "putar" in hay):
+            if n["x"] is not None and (n["text"] == "Play" or n["cd"] == "Play"):
                 tap_node(n)
                 played = True
                 break
+        if not played:
+            for n in nc:
+                hay = (n["text"] + " " + n["cd"]).lower()
+                if n["x"] is not None and ("play" in hay or "putar" in hay):
+                    tap_node(n)
+                    played = True
+                    break
         sleep(5)
         xmlp = dump("15b-player-after-play")
         shot("15b-player-after-play")
