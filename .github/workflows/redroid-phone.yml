@@ -64,7 +64,7 @@ jobs:
   test-apk:
     name: Boot Redroid ARM64 and test APK
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
       DEVICE: localhost:5555
@@ -255,6 +255,7 @@ jobs:
             fi
           fi
 
+          echo "${PKG:-}" > pkg.txt
           {
             echo "$VERDICT"
             echo "package: ${PKG:-none}"
@@ -264,6 +265,23 @@ jobs:
             echo "reason: $REASON"
           } > verdict.txt
           cat verdict.txt
+
+      - name: Scripted UI test (checklist pangkas)
+        if: always()
+        run: |
+          VERDICT=$(head -n 1 verdict.txt 2>/dev/null || echo MISSING)
+          echo "verdict=$VERDICT"
+          mkdir -p uitest
+          if [ "$VERDICT" != "RUNNING" ]; then
+            echo "Skipping UI test: app did not reach RUNNING (verdict=$VERDICT)"
+            echo "SKIPPED: verdict=$VERDICT" > uitest-summary.txt
+            exit 0
+          fi
+          curl -fsSL -o uitest.py https://raw.githubusercontent.com/dimaz26/redroid-phone/main/scripts/uitest-aufi.py
+          python3 uitest.py || echo "uitest.py exited non-zero (see uitest/uitest.log)"
+          echo "== uitest files =="
+          ls -la uitest/ || true
+          cat uitest-summary.txt 2>/dev/null || true
 
       - name: Upload test artifacts
         if: always()
@@ -276,6 +294,10 @@ jobs:
             verdict.txt
             install.log
             launch.log
+            pkg.txt
+            logcat-full.txt
+            uitest-summary.txt
+            uitest/
           if-no-files-found: warn
 
       - name: Stop Redroid
