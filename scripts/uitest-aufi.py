@@ -1,5 +1,68 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v7 (run 9).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v8 (run 10).
+
+v8 fixes (from run 9 / RUN9-VERDICT.md):
+  (1) EPUB CHECK: `opened` = player bar present + long story text
+      present + NO Library tab labels ('Stories'/'History') — the
+      BOOK TITLE requirement is REMOVED. Run 9 Diagnosis 1: the v7
+      check demanded the title 'The Happy Prince' in the dump, but
+      the reader shows CHAPTER content, never the book title (run 9
+      dump 06b: 'The Selfish Giant' chapter text + player bar +
+      'Completed' dialog) — the book WAS open and v7 wrongly failed
+      it.
+  (2) EPUB RETURN + open_translate_settings(): return from the EPUB
+      reader is a loop (max 3x): if the 'Completed' dialog is up,
+      tap its OK button first (centre (360,730), safe zone); else
+      safe_back(); re-dump + verify on_tab_screen after EACH step;
+      continue only on a tab screen. Run 9 Diagnosis 2: the EPUB
+      reader has NO header back button and NO Close button — the only
+      way out is KEYEVENT 4, TWICE (close dialog + exit reader);
+      v7 sent ONE Back, then go_tab TAP-MISSed (no tab bar in the
+      reader) and stage 6 never ran. open_translate_settings() is
+      hardened the same way: verify on_tab_screen after go_tab — if
+      not, Back up to 2x then go_tab again (the stage-7 recovery
+      pattern that saved run 9).
+  (3) VOICE ORACLE = the Voice button LABEL in the expanded player,
+      NOT the picker's RadioButton `selected` attribute. Run 9
+      Diagnosis 3: Aria WAS selected (label Device -> Aria +
+      MediaCodec audio/mpeg preview decode) while the re-dumped
+      picker stayed byte-identical with selected=false. So: tap one
+      voice, wait ~5s for the preview, leave the picker, open the
+      expanded player, and read the Voice button label. Picker-open
+      + voices-listed + no-blocking-CTA checks are kept.
+  (4) dismiss_tts_dialog() handles BOTH dialogs: 'No speech voice
+      installed' -> Cancel; "Couldn't start the speech voice" ->
+      Close (the node with the LARGEST y — dialog Close @ (360,1062),
+      NOT the player-bar Close @ (60,128)). Run 9 Diagnosis 4: the
+      second dialog appears AFTER Play is tapped; v7 only handled
+      the first, so it covered the rewrite and Options steps. Called
+      before rewrite, Options, and every reader step.
+  (5) AI TRANSLATION PROBE: after tapping 'Expand player', dump
+      TWICE (2s apart) before concluding the button is absent — the
+      renderer lags one dump behind the tap (run 9 Diagnosis 5: the
+      button WAS in the next dump).
+  (6) SAVE URL PROBE: the expanded player IS a valid reader state
+      (is_reader_open rejects it — no body text, no bottom player
+      bar). If expanded, collapse once with Back, then look for
+      Options — or record an honest skip. NEVER hardcode expanded
+      player button coordinates (they shift between runs: AI
+      Translation (78,1098) run 9 vs (139,1098) run 8; Voice
+      (360,1098) vs (421,1098)) — find_tap by content-desc.
+  (7) TARGET BAHASA INDONESIA is still the main goal — the v7 step
+      logic was correct (self-test 30/30) and is NOT changed; only
+      the road TO stage 6 is fixed (item 2).
+  (8) NEW — WEB PAGE TRANSLATE (fix4 main test, stage 6b): open an
+      English community site from the Home grid in the in-app
+      browser, find the PageTranslateButton (文A bubble — fix4
+      restored it), tap it, pick Bahasa Indonesia in the language
+      sheet, and verify the page translates via Google (Indonesian
+      text in the dump and/or gtxTranslate lines in logcat). Fresh
+      Redroid install = empty PAGE_TRANSLATE_HOSTS store, so NO
+      auto-translate is expected on the FIRST visit — the button +
+      sheet + translate-after-pick is what is tested. Bonus: revisit
+      the same host and check it auto-translates (remembered host).
+      If a site 403s / does not load (novelphoenix did in run 4),
+      record honestly and try the next English site.
 
 v7 fixes (from run 8 / RUN8-VERDICT.md):
   (1) ENFORCE translate TARGET = Bahasa Indonesia BEFORE Apply (the
@@ -736,11 +799,27 @@ def tap_header_back(nodes):
 def open_translate_settings():
     """From anywhere: go to the Profile tab and open AI Translation
     Settings. Returns True when the screen opened (fresh dump taken
-    by the caller afterwards)."""
-    go_tab(NAV_PROFILE)
-    sleep(1)
-    xml = dump("tmp-open-translate")
-    nodes = parse_nodes(xml)
+    by the caller afterwards).
+    v8 (run 9 Diagnosis 2): VERIFY we are on a tab screen after
+    go_tab — if not (e.g. still stuck in the EPUB reader), Back up
+    to 2x then go_tab again (the stage-7 recovery pattern that saved
+    run 9). v7 trusted go_tab blindly and TAP-MISSed the row, so
+    stage 6 never ran."""
+    nodes = None
+    for _attempt in range(3):
+        go_tab(NAV_PROFILE)
+        sleep(1)
+        xml = dump("tmp-open-translate")
+        nodes = parse_nodes(xml)
+        if on_tab_screen(nodes):
+            break
+        log("open_translate_settings: not on a tab screen after "
+            "go_tab — backing out and retrying")
+        tap_header_back(nodes)
+        sleep(1)
+    if nodes is None or not on_tab_screen(nodes):
+        log("open_translate_settings FAILED: never reached a tab screen")
+        return False
     ok, _ = tap_any(nodes, ["AI Translation Settings",
                             "Pengaturan Terjemahan AI"], exact=True)
     if not ok:
@@ -771,18 +850,159 @@ def is_reader_open(nodes):
     log(f"is_reader_open: title={title} body={body} player={player}")
     return bool(title and body and player)
 
+def epub_opened(nodes):
+    """EPUB book open = player bar + long story text + NO Library
+    tab labels ('Stories'/'History'). v8 (run 9 Diagnosis 1): the
+    v7 check wrongly demanded the BOOK TITLE ('The Happy Prince') in
+    the dump — the reader shows CHAPTER content, never the book
+    title (run 9 dump 06b: 'The Selfish Giant' chapter text + player
+    bar + 'Completed' dialog). The title requirement is removed."""
+    player = all(
+        any(n["cd"] == c for n in nodes)
+        for c in ["Play", "Chapter list", "Next chapter", "Previous chapter"])
+    body = any(len(n["text"]) > 80 for n in nodes)
+    tabs = (has_text(nodes, "Stories", exact=True)
+            or has_text(nodes, "History", exact=True))
+    log(f"epub_opened: player={player} body={body} lib_tabs={tabs}")
+    return bool(player and body and not tabs)
+
+def is_expanded_player(nodes):
+    """True when the EXPANDED player sheet is showing (Voice / AI
+    Translation buttons in the bottom sheet + a chapter title).
+    v8 (run 9 Diagnosis 5): the expanded player IS a valid reader
+    state — is_reader_open() rejects it (no body text, no bottom
+    player bar), so gates that demand the reader must accept it."""
+    title = any("Chapter" in t for t in all_texts(nodes))
+    sheet = (has_text(nodes, "AI Translation", exact=True)
+             or has_text(nodes, "Voice", exact=True))
+    return bool(title and sheet)
+
+def voice_button_label(nodes):
+    """Label of the Voice button in the expanded player (the TextView
+    inside the Button cd 'Voice'). v8 (run 9 Diagnosis 3): tapping a
+    voice in the picker does NOT flip the picker's RadioButton
+    `selected` attribute (re-dump byte-identical) — the selection IS
+    reflected in this label (run 9: 'Device' -> 'Aria' + MediaCodec
+    audio/mpeg preview decode). Returns the label or None."""
+    btn = None
+    for n in nodes:
+        if n["cd"] == "Voice" and "Button" in n["cls"]:
+            btn = n
+            break
+    if btn is None or btn["x1"] is None:
+        return None
+    for n in nodes:
+        if (n["cls"] == "android.widget.TextView" and n["text"]
+                and n["x"] is not None
+                and btn["x1"] <= n["x"] <= btn["x2"]
+                and btn["y1"] <= n["y"] <= btn["y2"]):
+            return n["text"]
+    return None
+
+def read_voice_label_after_pick():
+    """After a voice was tapped in the picker and we left the picker:
+    get to the EXPANDED player and read the Voice button label.
+    Returns the label or None. v8 (run 9 Diagnosis 3+5): the label
+    is the true selection oracle; the expanded player may need one
+    tap + a double dump (the renderer lags one dump behind)."""
+    for _attempt in range(2):
+        nodes = parse_nodes(dump("15i-voice-player"))
+        lab = voice_button_label(nodes)
+        if lab is not None:
+            return lab
+        exp = find_tap(nodes, "Expand player", exact=True)
+        if exp is not None:
+            tap_node(exp)
+            sleep(2)
+            parse_nodes(dump("15i-voice-expanded"))
+            sleep(2)
+            nodes = parse_nodes(dump("15i-voice-expanded2"))
+            return voice_button_label(nodes)
+        # Neither expanded nor expandable — back out once (e.g. out
+        # of Reading Settings) and retry.
+        tap_header_back(nodes)
+        sleep(2)
+    return voice_button_label(parse_nodes(dump("15i-voice-player")))
+
+def find_close_dialog_button(nodes):
+    """The 'Close' button of the "Couldn't start the speech voice"
+    dialog: among ALL nodes with text/cd 'Close', the one with the
+    LARGEST y. Evidence run 9 dump 15b: dialog Close @ (360,1062)
+    vs player-bar Close @ (60,128)."""
+    cands = [n for n in nodes
+             if (n["text"] == "Close" or n["cd"] == "Close")
+             and n["y"] is not None]
+    if not cands:
+        return None
+    cands.sort(key=lambda n: (n["y"], n["clickable"]))
+    return cands[-1]
+
+def web_page_loaded(nodes):
+    """Heuristic: the in-app browser actually rendered a page — some
+    long text, the site domain visible (address bar), or a WebView
+    node present. An error page shows only short text; web_page_error
+    covers the 403/unreachable case."""
+    if any(len(n["text"]) > 60 for n in nodes):
+        return True
+    joined = " ".join(all_texts(nodes))
+    if any(d in joined for d in [".com", ".id", ".mobi", ".net", ".org"]):
+        return True
+    return any("WebView" in n["cls"] for n in nodes)
+
+def web_page_error(nodes):
+    """True when the dump shows a load error (403/404/ERR_/unreachable)."""
+    joined = " ".join(all_texts(nodes)).lower()
+    return any(s in joined for s in ["403", "404", "err_",
+                                      "can't be reached",
+                                      "cannot be reached",
+                                      "tidak dapat dijangkau",
+                                      "tidak dapat memuat",
+                                      "connection"])
+
+def find_web_translate_button(nodes):
+    """The PageTranslateButton (文A bubble) in the in-app browser.
+    v8: fix4 restored it (run 10 main test). Its exact label is NOT
+    in any run-9 dump — no browser screen was ever visited — so
+    match broadly on text/cd ('文A' / 'translate' / 'terjemah'),
+    preferring a clickable Button. Returns the node or None."""
+    cands = []
+    for n in nodes:
+        hay = (n["text"] + " " + n["cd"])
+        if ("文A" in hay or "translate" in hay.lower()
+                or "terjemah" in hay.lower()) and n["x"] is not None:
+            cands.append(n)
+    if not cands:
+        return None
+    cands.sort(key=lambda n: (not n["clickable"],
+                              "Button" not in n["cls"]))
+    return cands[0]
+
 def dismiss_tts_dialog(nodes):
-    """If the 'No speech voice installed' dialog is showing (Redroid has
-    no TTS engine — not a crash), tap Cancel so the reader is usable.
-    Evidence (run 4 dump 13): dialog title + 'Open settings'/'Cancel'
-    buttons. Returns True if a Cancel tap was made."""
-    if not has_text(nodes, "No speech voice installed"):
+    """Dismiss EITHER TTS dialog Redroid can show (it has no TTS
+    engine — neither is a crash):
+      (1) 'No speech voice installed' -> tap Cancel.
+      (2) "Couldn't start the speech voice" -> tap Close (the node
+          with the LARGEST y — the dialog Close @ (360,1062), NOT
+          the player-bar Close @ (60,128)).
+    Evidence: dialog (1) run 4 dump 13; dialog (2) run 9 dump 15b
+    (appears AFTER Play is tapped). v8 (run 9 Diagnosis 4): v7 only
+    handled (1), so (2) covered the screen during the rewrite and
+    Options steps. Returns True if a dismiss tap was made."""
+    if has_text(nodes, "No speech voice installed"):
+        log("TTS dialog present ('No speech voice installed') - tapping Cancel")
+        ok, _ = tap_any(nodes, ["Cancel", "Batal"], exact=True)
+        if not ok:
+            log("TTS dialog Cancel NOT FOUND by text")
+        return ok
+    if has_text(nodes, "Couldn't start the speech voice"):
+        log("TTS dialog present (\"Couldn't start the speech voice\") - "
+            "tapping Close (max y)")
+        n = find_close_dialog_button(nodes)
+        if n is not None:
+            return tap_node(n)
+        log("TTS dialog Close NOT FOUND")
         return False
-    log("TTS dialog present ('No speech voice installed') - tapping Cancel")
-    ok, _ = tap_any(nodes, ["Cancel", "Batal"], exact=True)
-    if not ok:
-        log("TTS dialog Cancel NOT FOUND by text")
-    return ok
+    return False
 
 def find_switch(nodes, cd_label):
     """Find a Switch node by content-desc (e.g. 'Auto translation').
@@ -938,7 +1158,7 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v7 start pkg={PKG}")
+    log(f"uitest v8 start pkg={PKG}")
     # v7: translate target, set in stage 6 (None = stage 6 never ran).
     translate_target = None
 
@@ -1132,31 +1352,37 @@ def main():
             for cand in ["Buat Audio", "Create Audio", "Create audio"]:
                 if has_text(n6b, cand, exact=False):
                     log(f"Buat Audio FOUND on EPUB screen: {cand!r}")
-            opened = (has_text(n6b, "The Happy Prince", exact=False)
-                      and (is_reader_open(n6b)
-                           or any(re.search(r"Chapter\s*\d", t)
-                                  for t in all_texts(n6b))
-                           or (not has_text(n6b, "Stories", exact=True)
-                               and not has_text(n6b, "History",
-                                                exact=True))))
+            # v8 (run 9 Diagnosis 1): the book TITLE never appears on
+            # the chapter-content screen — v7 demanded it and wrongly
+            # failed an OPEN book (run 9 dump 06b: 'The Selfish
+            # Giant' text + player bar + 'Completed' dialog).
+            opened = epub_opened(n6b)
             alive6, _ = pid_alive()
             check("epub-happy-prince", bool(opened and alive6),
-                  "book opened (chapter list / reader)" if opened else
+                  "book opened (reader: player bar + story text)" if opened else
                   "tap did not open the book; dump still shows Library")
-            xml6r = dump("06c-epub-back")
-            n6r = parse_nodes(xml6r)
-            if not on_tab_screen(n6r):
-                tap_header_back(n6r)
+            # v8 (run 9 Diagnosis 2): the EPUB reader has NO header
+            # back button and NO Close button — the only way out is
+            # KEYEVENT 4, TWICE when the 'Completed' dialog is up
+            # (once closes the dialog, once exits the reader). v7
+            # sent a single Back and then go_tab TAP-MISSed (no tab
+            # bar in the reader) — the cascade killed stage 6.
+            # Loop: tap the dialog's OK first if it is showing,
+            # else safe_back(); verify on_tab_screen after each step.
+            n6r = parse_nodes(dump("06c-epub-back"))
+            for _rb in range(3):
+                if on_tab_screen(n6r):
+                    break
+                if has_text(n6r, "Completed"):
+                    okb = find_tap(n6r, "OK", exact=True)
+                    if okb is not None and tap_node(okb):
+                        log("EPUB return: tapped OK on 'Completed' dialog")
+                    else:
+                        safe_back()
+                else:
+                    safe_back()
                 sleep(2)
-                go_tab(NAV_LIBRARY)
-                sleep(1)
-                xml6r = dump("06c-epub-back2")
-                n6r = parse_nodes(xml6r)
-            if not on_tab_screen(n6r):
-                go_tab(NAV_HOME)
-                sleep(1)
-                xml6r = dump("06c-epub-back3")
-                n6r = parse_nodes(xml6r)
+                n6r = parse_nodes(dump("06c-epub-back"))
             log(f"EPUB return: on_tab_screen={on_tab_screen(n6r)} "
                 f"home={is_home_screen(n6r)}")
         else:
@@ -1519,6 +1745,234 @@ def main():
             check("story-memory-konten-terbuka", False,
                   "Translate settings never opened")
 
+    # ---------- Stage 6b: terjemah halaman web (UJIAN UTAMA fix4) ----------
+    # fix4 restored PageTranslateButton 50398 + PageTranslateLangSheet
+    # 50415 (trim B2 had nulled both heads). The in-app browser
+    # (GlobalBrowser) owns a page-translate controller; the 文A bubble
+    # is the ONLY entry to web-page translation, and remembered hosts
+    # (PAGE_TRANSLATE_HOSTS) auto-translate on revisit — but a fresh
+    # Redroid install has an EMPTY host store, so NO auto-translate is
+    # expected on the FIRST visit. What is tested here: the button
+    # APPEARS on an English site, tapping it opens the language
+    # sheet, picking Bahasa Indonesia translates the page via Google
+    # (gtxTranslate in logcat and/or Indonesian text in the dump).
+    # Entry: the "Populer di Komunitas" site grid on Home (below the
+    # fold — scroll first). English sites first, so translating to
+    # Indonesian is observable; Indonesian sites would be a no-op.
+    # If a site 403s / does not load on Redroid (novelphoenix did in
+    # run 4), that is recorded honestly and the next site is tried.
+    if budget_left():
+        web_site = None
+        web_button = False
+        web_sheet = False
+        web_translated = False
+        web_score = 0
+        web_gtx = 0
+        web_tried = []
+        web_detail = ""
+        # Get to Home first (stage 6 may have left us on the
+        # Translate/Profile screen).
+        go_tab(NAV_HOME)
+        sleep(1)
+        nw0 = parse_nodes(dump("10-web-home"))
+        for _att in range(2):
+            if is_home_screen(nw0):
+                break
+            tap_header_back(nw0)
+            sleep(1)
+            go_tab(NAV_HOME)
+            sleep(1)
+            nw0 = parse_nodes(dump("10-web-home"))
+        if not is_home_screen(nw0):
+            web_detail = "could not return to Home for the web test"
+            log("WEB: " + web_detail)
+            check("web-translate-halaman", False, web_detail)
+        else:
+            site_cands = ["webnovel.com", "dreame.com", "goodnovel.com",
+                          "wattpad.com"]
+            nwb = []
+            for site in site_cands[:3]:
+                sn2, hit2 = scroll_to_text(
+                    [site], max_swipes=6, dump_name="10-web-site-scroll",
+                    substr=False)
+                if not hit2:
+                    web_tried.append(f"{site}: not in grid")
+                    continue
+                sn = find_tap(sn2, site, exact=False)
+                if sn is None:
+                    web_tried.append(f"{site}: node not found")
+                    continue
+                if not tap_node_safe(
+                        sn, lambda ns: find_tap(ns, site, exact=False),
+                        "10-web-site-scroll"):
+                    web_tried.append(f"{site}: tap refused")
+                    continue
+                sleep(8)
+                xmlwb = dump("10-web-browser")
+                shot("10-web-browser")
+                nwb = parse_nodes(xmlwb)
+                log("WEB-BROWSER texts: "
+                    + " | ".join(all_texts(nwb)[:120]))
+                log("WEB-BROWSER clickable: " + clickable_list(nwb))
+                if web_page_error(nwb) or not web_page_loaded(nwb):
+                    sleep(5)
+                    nwb = parse_nodes(dump("10-web-browser2"))
+                    log("WEB-BROWSER retry texts: "
+                        + " | ".join(all_texts(nwb)[:80]))
+                if web_page_error(nwb):
+                    web_tried.append(f"{site}: error page")
+                    tap_header_back(nwb)
+                    sleep(2)
+                    go_tab(NAV_HOME)
+                    sleep(1)
+                    continue
+                if not web_page_loaded(nwb):
+                    web_tried.append(f"{site}: page did not load")
+                    tap_header_back(nwb)
+                    sleep(2)
+                    go_tab(NAV_HOME)
+                    sleep(1)
+                    continue
+                web_site = site
+                break
+            if web_site is None:
+                web_detail = "no English site loaded: " + "; ".join(web_tried)
+                log("WEB: " + web_detail)
+                check("web-translate-halaman", False, web_detail)
+            else:
+                # The translate button (PageTranslateButton 50398,
+                # the 文A bubble) — fix4 restored it; its exact label
+                # is NOT in any run-9 dump (no browser screen was
+                # ever visited), so match broadly and log the full
+                # clickable list as evidence (already logged above).
+                btn = find_web_translate_button(nwb)
+                if btn is None:
+                    sleep(5)
+                    nwb = parse_nodes(dump("10-web-browser3"))
+                    btn = find_web_translate_button(nwb)
+                    log("WEB: button retry after 5s: "
+                        + ("found" if btn else "still not found"))
+                web_button = btn is not None
+                log(f"WEB: translate button found={web_button} "
+                    f"node={btn}")
+                if btn is not None:
+                    before_texts = set(t for t in all_texts(nwb)
+                                       if len(t) > 60)
+                    if tap_node_safe(
+                            btn, lambda ns: find_web_translate_button(ns),
+                            "10-web-button-scroll"):
+                        sleep(3)
+                        xmlws = dump("10b-web-sheet")
+                        shot("10b-web-sheet")
+                        nws = parse_nodes(xmlws)
+                        log("WEB-SHEET texts: "
+                            + " | ".join(all_texts(nws)[:160]))
+                        log("WEB-SHEET clickable: " + clickable_list(nws))
+                        # The sheet lists languages — pick Bahasa
+                        # Indonesia. If it instead shows the saved
+                        # target already selected with an
+                        # Apply/Terapkan button, tap that.
+                        sheet_open = (any(has_text(nws, ln, exact=False)
+                                          for ln in LANG_NAMES)
+                                      or has_text(nws, "Show original",
+                                                  exact=False))
+                        picked = None
+                        if sheet_open:
+                            web_sheet = True
+                            for cand in ["Bahasa Indonesia", "Indonesian"]:
+                                ln = find_tap(nws, cand, exact=False)
+                                if ln is not None:
+                                    if tap_node_safe(
+                                            ln,
+                                            lambda ns: find_tap(ns, cand,
+                                                                exact=False),
+                                            "10b-web-sheet-scroll"):
+                                        picked = cand
+                                    break
+                            if picked is None:
+                                ap = find_tap(nws, "Apply", exact=True)
+                                if ap is None:
+                                    ap = find_tap(nws, "Terapkan",
+                                                  exact=True)
+                                if ap is not None and tap_node(ap):
+                                    picked = "Apply (target already set)"
+                        log(f"WEB: sheet open={sheet_open} "
+                            f"picked={picked!r}")
+                        if picked is not None:
+                            sleep(10)
+                            xmlwt = dump("10c-web-translated")
+                            shot("10c-web-translated")
+                            nwt = parse_nodes(xmlwt)
+                            log("WEB-TRANSLATED texts: "
+                                + " | ".join(all_texts(nwt)[:160]))
+                            web_score, _snip = indonesian_body_score(nwt)
+                            gtx = logcat_app_lines(
+                                ["gtx", "translat", "googletranslate"])
+                            web_gtx = len(gtx)
+                            for ln in gtx[:5]:
+                                log("  logcat-gtx: " + ln)
+                            after_texts = set(t for t in all_texts(nwt)
+                                              if len(t) > 60)
+                            text_changed = before_texts != after_texts
+                            log(f"WEB: id_score={web_score} gtx={web_gtx} "
+                                f"text_changed={text_changed}")
+                            web_translated = bool(
+                                web_score >= 4 or web_gtx > 0
+                                or text_changed)
+                        else:
+                            web_detail = ("sheet opened but no 'Bahasa "
+                                          "Indonesia' entry / Apply "
+                                          "button — APP FINDING")
+                            log("WEB: " + web_detail)
+                    else:
+                        web_detail = "translate button tap refused"
+                        log("WEB: " + web_detail)
+                # Bonus (best effort): revisit the same host — the
+                # host should now be remembered (rememberPageTranslate
+                # Host) and auto-translate on the second visit. This
+                # is the user's original scenario ("buka website
+                # langsung terjemah" in the original app).
+                web_revisit = None
+                if web_translated and budget_left():
+                    tap_header_back(parse_nodes(dump("10d-web-back")))
+                    sleep(2)
+                    go_tab(NAV_HOME)
+                    sleep(1)
+                    sn3, hit3 = scroll_to_text(
+                        [web_site], max_swipes=6,
+                        dump_name="10-web-revisit-scroll", substr=False)
+                    if hit3:
+                        sn = find_tap(sn3, web_site, exact=False)
+                        if sn is not None and tap_node_safe(
+                                sn,
+                                lambda ns: find_tap(ns, web_site,
+                                                    exact=False),
+                                "10-web-revisit-scroll"):
+                            sleep(10)
+                            nwr = parse_nodes(dump("10e-web-revisit"))
+                            sc_r, _ = indonesian_body_score(nwr)
+                            web_revisit = bool(sc_r >= 4)
+                            log(f"WEB revisit {web_site}: "
+                                f"id_score={sc_r} auto={web_revisit}")
+                            tap_header_back(nwr)
+                            sleep(2)
+                check("web-translate-halaman",
+                      bool(web_button and web_sheet and web_translated),
+                      f"site={web_site} button={web_button} "
+                      f"sheet={web_sheet} translated={web_translated} "
+                      f"id_score={web_score} gtx={web_gtx} "
+                      f"revisit_auto={web_revisit} tried={web_tried} "
+                      f"{web_detail}")
+                # Return to a tab screen so stage 7 navigation is clean.
+                nwb2 = parse_nodes(dump("10d-web-back"))
+                for _rb in range(3):
+                    if on_tab_screen(nwb2):
+                        break
+                    tap_header_back(nwb2)
+                    sleep(2)
+                    nwb2 = parse_nodes(dump("10d-web-back"))
+                log(f"WEB return: on_tab_screen={on_tab_screen(nwb2)}")
+
     # ---------- Stage 7: buka bab via kartu contoh di Beranda ----------
     chapter_opened = False
     home_unreachable = False
@@ -1684,6 +2138,13 @@ def main():
         ensure_foreground()
         xmlr = dump("15c-rewrite-check")
         nr = parse_nodes(xmlr)
+        # v8 (run 9 Diagnosis 4): the "Couldn't start the speech
+        # voice" dialog appears AFTER Play and covers the reader —
+        # dismiss it here too, not just after Play.
+        if dismiss_tts_dialog(nr):
+            sleep(2)
+            xmlr = dump("15c-rewrite-check2")
+            nr = parse_nodes(xmlr)
         promo = find_tap(nr, "Smooth rewrite", exact=False)
         if promo is not None:
             tap_node(promo)
@@ -1784,7 +2245,11 @@ def main():
                     if exp is not None:
                         tap_node(exp)
                         sleep(2)
-                        xmle = dump("15f-player-expanded")
+                        # v8: renderer lags one dump behind the tap
+                        # (run 9 Diagnosis 5) — dump twice.
+                        parse_nodes(dump("15f-player-expanded"))
+                        sleep(2)
+                        xmle = dump("15f-player-expanded2")
                         shot("15f-player-expanded")
                         ne = parse_nodes(xmle)
                         log("EXPANDED-PLAYER texts: "
@@ -1887,28 +2352,41 @@ def main():
                              if nm in ID_VOICE_NAMES
                              or "Indonesia" in nm or "TikTok" in nm
                              or "Device" in nm or "Google" in nm]
-                # v7: tap ONE voice and prove it is SELECTED
-                # (RadioButton selected=true) without a paywall.
+                # v8 (run 9 Diagnosis 3): the ORACLE is the Voice
+                # button LABEL in the expanded player, NOT the
+                # picker's RadioButton `selected` attribute — run 9
+                # proved Aria was selected (label Device -> Aria +
+                # MediaCodec audio/mpeg preview decode) while the
+                # re-dumped picker stayed byte-identical with
+                # selected=false. So: tap one voice, wait ~5s for
+                # the preview, leave the picker, and read the label
+                # via read_voice_label_after_pick().
                 selected_name = None
                 selected_ok = False
                 banner2, cta2 = banner, banner_cta
+                voice_label = None
                 if voices:
                     vname, vnode = voices[0]
                     if tap_node_safe(vnode, first_voice_node,
                                      "15i-voice-select-scroll"):
                         selected_name = vname
-                        sleep(2)
+                        sleep(5)
                         xmlvs = dump("15i-voice-selected")
                         shot("15i-voice-selected")
                         nvs = parse_nodes(xmlvs)
                         log("VOICE-SELECTED texts: "
                             + " | ".join(all_texts(nvs)[:160]))
-                        for n in nvs:
-                            if ("RadioButton" in n["cls"]
-                                    and n["cd"] == vnode["cd"]):
-                                selected_ok = bool(n["selected"])
-                                break
                         banner2, cta2 = blocking_paywall(nvs)
+                        bk = find_tap(nvs, "Back", exact=True)
+                        if bk is not None:
+                            tap_node(bk)
+                        else:
+                            safe_back()
+                        sleep(2)
+                        voice_label = read_voice_label_after_pick()
+                        log(f"Voice button label after selecting "
+                            f"{vname!r}: {voice_label!r}")
+                        selected_ok = (voice_label == vname)
                     else:
                         selected_name = f"{vname} (tap refused)"
                 alive, _ = pid_alive()
@@ -1916,8 +2394,9 @@ def main():
                       bool(voices and not banner and not banner2
                            and selected_ok and alive),
                       f"lang={picker_lang!r} voices={voice_names} "
-                      f"indonesian={voices_id} selected={selected_name!r}="
-                      f"{selected_ok} banner={banner}/{banner2} "
+                      f"indonesian={voices_id} selected={selected_name!r} "
+                      f"label={voice_label!r} ok={selected_ok} "
+                      f"banner={banner}/{banner2} "
                       f"cta={banner_cta or cta2} {picker_how} {lang_note}")
             else:
                 check("voice-picker-tanpa-banner", False,
@@ -1955,7 +2434,12 @@ def main():
                 if expj is not None:
                     tap_node(expj)
                     sleep(2)
-                    xmlj = dump("15j-ai-expanded")
+                    # v8 (run 9 Diagnosis 5): the renderer lags one
+                    # dump behind the tap — dump TWICE (2s apart)
+                    # before concluding the button is absent.
+                    parse_nodes(dump("15j-ai-expanded"))
+                    sleep(2)
+                    xmlj = dump("15j-ai-expanded2")
                     nj = parse_nodes(xmlj)
                     dismiss_tts_dialog(nj)
             ai_btn = find_tap(nj, "AI Translation", exact=True)
@@ -1993,6 +2477,19 @@ def main():
             xmlsu0 = dump("15i-saveurl-check")
             nsu0 = parse_nodes(xmlsu0)
             dismiss_tts_dialog(nsu0)
+            # v8 (run 9 Diagnosis 5): the expanded player IS a valid
+            # reader state — is_reader_open() rejects it (no body
+            # text, no bottom player bar). If expanded, collapse it
+            # once with Back, then re-check; otherwise record an
+            # honest skip (never force the probe).
+            if not is_reader_open(nsu0) and is_expanded_player(nsu0):
+                log("Save URL probe: expanded player showing — "
+                    "collapsing once with Back")
+                safe_back()
+                sleep(2)
+                xmlsu0 = dump("15i-saveurl-check2")
+                nsu0 = parse_nodes(xmlsu0)
+                dismiss_tts_dialog(nsu0)
             if is_reader_open(nsu0):
                 opt2 = find_tap(nsu0, "Options", exact=True)
                 if opt2 is not None:
