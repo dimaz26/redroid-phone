@@ -1,11 +1,54 @@
 #!/usr/bin/env python3
-"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v4 (run 6).
+"""Scripted UI test for Muse Aufi trim build (id.aufi.bersih) on Redroid. v5 (run 7).
 
 Reads pkg.txt (package written by the verdict step). Writes:
   uitest/<stage>.png, uitest/<stage>.xml, uitest/uitest.log
   uitest-summary.txt (CHECK lines), logcat-full.txt, uitest/logcat-app.txt
 Every stage is best-effort: failures are logged, never abort the run.
 Time budget: 40 minutes from script start, then go to final logcat.
+
+v5 fixes (from run 6 / RUN6-VERDICT.md):
+  (1) NAV-BAR-SAFE TAPS: NEVER tap a node whose centre falls in the
+      Redroid system nav-bar zone [0,1184][720,1280] on the 720x1280
+      screen. Run 6 biang: the Story memory Button sat at bounds
+      [66,1176][654,1280], centre (360,1228) — on top of the system
+      Home button — so the tap kicked the app to the launcher.
+      tap_node() now REFUSES such taps (logs + returns False);
+      tap_node_safe() swipes up until the node's centre rises above
+      y=1184, then taps (max 5 swipes, then gives up honestly).
+      Bottom-nav tabs are safe (centre y=1121 < 1184 — verified in
+      run 6 dump 00-home-after-onboard.xml).
+  (2) SCREEN CHECKS VERIFY DUMP CONTENT, never pid-only. Run 6
+      correction: check `story-memory-layar-terbuka` passed while
+      dump 08b was the launcher — the v4 check only verified pid
+      alive. v5 is_story_memory_screen() requires the "Story memory"
+      header in the dump AND no launcher markers ("Gallery" /
+      "WebView Browser Tester"). Same rule applies to every new
+      screen check from now on.
+  (3) STAGE 7 MUST VERIFY HOME IS SHOWING after go_tab (is_home_screen
+      on a fresh dump). Run 6: go_tab(Home) TAP-MISSed on the
+      Translate screen (no bottom nav there) and stage 7 ignored the
+      return value, dumping the wrong screen and cascading into 5
+      misleading GAGALs. v5: if Home is not showing, back out via the
+      header back button (Translate -> Profile, up to 2 backs) then
+      go_tab again; if it still fails, record ONE honest GAGAL
+      "could not return to Home" and SKIP stage 7b entirely (no
+      cascade of "chapter never opened").
+  (4) TAP APPLY after choosing Google, then verify the choice
+      PERSISTED (run 6: Apply never tapped, persistence unproven).
+      After Apply the screen either closes to Profile (then re-open
+      the settings and re-verify Auto ON + Google selected) or stays
+      (then Apply must be gone and Google still selected=true).
+  (5) Verify the translator choice via the RadioButton `selected`
+      attribute (parse_nodes now captures `selected`), not just
+      "option still on screen". Run 6: Google was already
+      selected=true by default when Auto turned ON.
+  Kept from v3-v4: EN-first + ID fallback labels (user decision
+  19:01 — do NOT change the device locale); safe_back();
+  scroll_to_text(); is_reader_open(); dismiss_tts_dialog();
+  foreground via ResumedActivity; tap Play exact; turn the Auto
+  translation Switch ON first before looking for the Google picker
+  (proven run 6: OFF -> ON reveals the picker section).
 
 v4 fixes (from run 5 / RUN5-VERDICT.md):
   (1) TRANSLATOR PICKER: the picker section only renders when the
@@ -117,6 +160,12 @@ OUT = "uitest"
 os.makedirs(OUT, exist_ok=True)
 T0 = time.time()
 BUDGET = 40 * 60
+# Redroid screen is 720x1280; the system navigation bar occupies the
+# strip y in [1184, 1280] (a [View] node with bounds [0,1184][720,1280]
+# in every dump). A tap whose centre falls in that strip hits a SYSTEM
+# button (Home in the middle, x~360) instead of the app — run 6 biang.
+# tap_node() refuses such taps; tap_node_safe() swipes first.
+NAV_BAR_TOP = 1184
 SUMMARY = []
 
 # ---------------- label tables: [EN, ID] (EN first) ----------------
@@ -255,6 +304,7 @@ def parse_nodes(xml):
         nodes.append({"text": t, "cd": cd, "cls": n.get("class") or "",
                       "clickable": n.get("clickable") == "true",
                       "checked": n.get("checked") == "true",
+                      "selected": n.get("selected") == "true",
                       "x": cx, "y": cy})
     return nodes
 
@@ -292,17 +342,33 @@ def find_tap(nodes, needle, exact=False):
     return cands[0]
 
 def tap_node(n):
+    """Tap a node centre. REFUSES (returns False) when the centre
+    falls in the system nav-bar zone (y >= NAV_BAR_TOP) — run 6 biang:
+    such a tap hits the system Home button and kicks the app to the
+    launcher. Callers that must tap a low node use tap_node_safe(),
+    which swipes up first. Returns True when the tap was sent."""
+    if n["y"] is not None and n["y"] >= NAV_BAR_TOP:
+        log(f"REFUSE tap @ ({n['x']},{n['y']}) text={n['text']!r} "
+            f"cd={n['cd']!r} — centre in system nav-bar zone "
+            f"(y >= {NAV_BAR_TOP}); swipe up first (tap_node_safe)")
+        return False
     adb("shell", "input", "tap", n["x"], n["y"])
     log(f"TAP node @ ({n['x']},{n['y']}) text={n['text']!r} cd={n['cd']!r}")
+    return True
 
 def tap_any(nodes, candidates, exact=True):
-    """Try each candidate in order; return (ok, matched_label)."""
+    """Try each candidate in order; return (ok, matched_label).
+    A tap REFUSED by tap_node (centre in the nav-bar zone) counts as
+    NOT ok — the caller must swipe first (tap_node_safe) instead of
+    assuming the tap landed."""
     for c in candidates:
         n = find_tap(nodes, c, exact=exact)
         if n:
-            tap_node(n)
-            log(f"TAP matched {c!r}")
-            return True, c
+            if tap_node(n):
+                log(f"TAP matched {c!r}")
+                return True, c
+            log(f"TAP REFUSED for {c!r} (nav-bar zone) — not counted as ok")
+            return False, c
     log(f"TAP MISS any of {candidates}")
     return False, None
 
@@ -342,6 +408,124 @@ def scroll_to_text(candidates, max_swipes=6, dump_name="tmp-scroll",
             sleep(1)
     log(f"scroll_to_text: NOT FOUND any of {candidates} after {max_swipes} swipes")
     return nodes, None
+
+def tap_node_safe(n, refind, dump_name, max_swipes=5):
+    """Tap a node that may sit in the system nav-bar zone: swipe up
+    until its centre rises above NAV_BAR_TOP, then tap. refind(nodes)
+    must re-locate the same node after each swipe (e.g. a find_tap
+    closure). Returns True only when the tap was actually sent.
+    Evidence (run 6 dump 08): Story memory Button bounds
+    [66,1176][654,1280], centre (360,1228) — a plain tap hit the
+    system Home button and kicked the app to the launcher."""
+    cur = n
+    for i in range(max_swipes + 1):
+        if cur is not None and cur["y"] is not None and cur["y"] < NAV_BAR_TOP:
+            return tap_node(cur)
+        if i < max_swipes:
+            log(f"tap_node_safe: centre y={cur['y'] if cur else None} "
+                f"in nav-bar zone — swipe up ({i + 1}/{max_swipes})")
+            swipe_up()
+            sleep(1)
+            xml = dump(dump_name)
+            nodes = parse_nodes(xml)
+            cur = refind(nodes)
+            if cur is None:
+                log("tap_node_safe: node vanished after swipe — NOT tapping")
+                return False
+        else:
+            log("tap_node_safe: node never rose above nav-bar zone "
+                "after max swipes — NOT tapping")
+            return False
+    return False
+
+def radio_selected(nodes, name):
+    """Selected state of the RadioButton whose content-desc starts
+    with `name` (e.g. 'Google' matches cd 'Google, Free').
+    Returns True/False, or None if no such RadioButton is on screen.
+    Evidence (run 6 dump 08): RadioButton cd 'Google, Free'
+    selected=true, cd 'Gemini, Better ...' selected=false."""
+    for n in nodes:
+        if "RadioButton" in n["cls"] and (n["cd"] or "").startswith(name):
+            return n["selected"]
+    return None
+
+def is_launcher_dump(nodes):
+    """True when the dump shows the system launcher, not our app.
+    Evidence (run 6 dump 08b): launcher icons 'Gallery', 'WebView
+    Browser Tester', 'Camera' as app labels."""
+    return (has_text(nodes, "WebView Browser Tester")
+            or has_text(nodes, "Gallery", exact=True))
+
+def on_tab_screen(nodes):
+    """True when the dump shows one of our tab screens (bottom nav
+    present). The launcher also has a 'Home' label, so launcher dumps
+    are excluded first."""
+    if is_launcher_dump(nodes):
+        return False
+    return any(has_text(nodes, t) for t in
+               ["Home", "Library", "Profile", "Beranda", "Pustaka", "Profil"])
+
+def is_story_memory_screen(nodes):
+    """True only when the dump CONTENT proves the Story memory screen
+    is open: its header text present, the Translate screen's own
+    markers ("Auto translation" — the screen that HOLDS the Story
+    memory button) absent, and no launcher markers.
+    v5 (run 6 correction): v4 checked pid-alive only and wrongly
+    passed on a launcher dump. Note the Translate settings screen
+    itself contains a "Story memory" BUTTON, so that text alone does
+    not prove the screen opened."""
+    return (has_text(nodes, "Story memory", exact=False)
+            and not has_text(nodes, "Auto translation", exact=False)
+            and not is_launcher_dump(nodes))
+
+def story_count(nodes):
+    """Stored-story count string from the dump ('0 stories', '3
+    stories', ...) or '?' when not visible. Evidence (run 6 dump
+    07): the Story memory button cd ends with ', 0 stories'."""
+    joined = " ".join(all_texts(nodes)) + " " + " ".join(
+        n["cd"] for n in nodes if n["cd"])
+    m = re.search(r"(\d+)\s*stor", joined)
+    return f"{m.group(1)} stories" if m else "?"
+
+def tap_header_back(nodes):
+    """Go back via the top-left header back Button (its content-desc
+    is the screen title, e.g. 'Translate & rewrite' — evidence run 6
+    dump 07: Button cd 'Translate & rewrite' bounds [8,60][96,148]).
+    Falls back to safe_back() (KEYEVENT 4) when no such button is
+    found. Returns True when a back action was sent."""
+    for n in nodes:
+        if (n["cls"] == "android.widget.Button" and n["clickable"]
+                and n["x"] is not None and n["x"] < 120
+                and n["y"] is not None and n["y"] < 200):
+            if tap_node(n):
+                log(f"header back tapped @ ({n['x']},{n['y']}) "
+                    f"cd={n['cd']!r}")
+                return True
+            return False
+    log("no header back button found — falling back to safe_back")
+    return safe_back()
+
+def open_translate_settings():
+    """From anywhere: go to the Profile tab and open AI Translation
+    Settings. Returns True when the screen opened (fresh dump taken
+    by the caller afterwards)."""
+    go_tab(NAV_PROFILE)
+    sleep(1)
+    xml = dump("tmp-open-translate")
+    nodes = parse_nodes(xml)
+    ok, _ = tap_any(nodes, ["AI Translation Settings",
+                            "Pengaturan Terjemahan AI"], exact=True)
+    if not ok:
+        nodes2, hit = scroll_to_text(
+            ["AI Translation Settings", "Pengaturan Terjemahan AI"],
+            max_swipes=5, dump_name="tmp-open-translate")
+        if hit:
+            ok, _ = tap_any(nodes2, [hit], exact=False)
+    if ok:
+        sleep(2)
+        return True
+    log("open_translate_settings FAILED")
+    return False
 
 def is_reader_open(nodes):
     """Reader open = chapter title + body text + player bar.
@@ -526,7 +710,7 @@ def go_tab(candidates):
     return False
 
 def main():
-    log(f"uitest v4 start pkg={PKG}")
+    log(f"uitest v5 start pkg={PKG}")
 
     # ---------- Stage 0: home after launch ----------
     ensure_foreground()
@@ -759,97 +943,224 @@ def main():
                         dump_name="07c-translator-sheet", substr=True)
             shot("07b-translate-scroll")
             log("TRANSLATE-SCROLL texts: " + " | ".join(all_texts(n7s)))
+            # v5 (run 6 lesson): verify the choice via the RadioButton
+            # `selected` attribute — NOT just "option still on screen".
+            # Run 6 proved Google is already selected=true by default
+            # when Auto turns ON (the tap itself is a no-op), so the
+            # attribute is the real evidence. The tap itself goes
+            # through tap_node_safe (the option could sit low on the
+            # screen after scrolling).
             sel = False
             hit = None
+            google_selected = None
             if pick_hit:
-                sel, hit = tap_any(n7s, [pick_hit], exact=False)
+                gn = find_tap(n7s, pick_hit, exact=False)
+                if gn is not None:
+                    sel = tap_node_safe(
+                        gn,
+                        lambda ns: find_tap(ns, pick_hit, exact=False),
+                        "08-translate-google-scroll")
+                    hit = pick_hit if sel else None
             sleep(2)
             xml8 = dump("08-translate-google")
             shot("08-translate-google")
             n8 = parse_nodes(xml8)
             log("TRANSLATE-GOOGLE texts: " + " | ".join(all_texts(n8)))
+            google_selected = radio_selected(n8, "Google")
+            gemini_selected = radio_selected(n8, "Gemini")
+            log(f"RadioButton selected: Google={google_selected} "
+                f"Gemini={gemini_selected}")
             alive, _ = pid_alive()
-            still_there, _ = has_any(n8, TRANSLATOR_PICK, substr=True)
-            check("pilih-penerjemah-google",
-                  bool(sel and alive and still_there),
-                  f"auto_on={auto_on} tapped={hit}; Google option still on screen={still_there}")
-            # Best effort: open the Story memory screen (button on this
-            # screen) and log how many stories are stored. A 2nd story
-            # cannot be fabricated on a fresh phone, so story-memory #2
-            # itself stays unproven — this only proves the screen opens
-            # without crash.
+            # v5: STORY MEMORY FIRST (it lives on this screen), with a
+            # nav-bar-safe tap — run 6 biang: after Auto ON the content
+            # grows and the button drops to bounds [66,1176][654,1280],
+            # centre (360,1228) inside the system nav-bar zone, so a
+            # plain tap hit the system Home button and kicked the app
+            # to the launcher. tap_node_safe swipes up until the
+            # button's centre is above y=1184, then taps.
+            # The screen check verifies DUMP CONTENT (header "Story
+            # memory" + no launcher markers) — v4's pid-only check
+            # wrongly passed on a launcher dump (RUN6-VERDICT.md
+            # correction). A 2nd story cannot be fabricated on a fresh
+            # phone, so #2 itself stays unproven — this proves the
+            # screen opens and logs the stored count (0 stories).
             if budget_left():
                 sm = find_tap(n8, "Story memory", exact=False)
                 if sm is not None:
-                    tap_node(sm)
+                    tapped_sm = tap_node_safe(
+                        sm,
+                        lambda ns: find_tap(ns, "Story memory", exact=False),
+                        "08b-story-memory-scroll")
                     sleep(2)
                     xml8b = dump("08b-story-memory")
                     shot("08b-story-memory")
                     n8b2 = parse_nodes(xml8b)
                     log("STORY-MEMORY texts: " + " | ".join(all_texts(n8b2)))
+                    sm_open = is_story_memory_screen(n8b2)
+                    count = story_count(n8b2)
                     alive2, _ = pid_alive()
-                    check("story-memory-layar-terbuka", bool(alive2),
-                          "screen opened; stored-story count in dump text above")
-                    safe_back()
-                    sleep(1)
+                    check("story-memory-layar-terbuka",
+                          bool(tapped_sm and sm_open and alive2),
+                          f"screen content verified={sm_open}; stored={count}")
+                    if sm_open:
+                        # Back to the Translate screen (header back
+                        # button first; safe_back as fallback).
+                        tap_header_back(n8b2)
+                        sleep(1)
                 else:
                     check("story-memory-layar-terbuka", False,
                           "Story memory button not found on Translate screen")
-            safe_back()
+            # v5: TAP APPLY, then verify the choice PERSISTED (run 6:
+            # Apply was never tapped, so persistence was unproven).
+            # After Apply the screen either closes to Profile (then
+            # re-open the settings and re-verify Auto ON + Google
+            # selected) or stays (then Apply must be gone and Google
+            # still selected=true).
+            apply_tapped = False
+            persisted = False
+            persist_how = ""
+            if budget_left():
+                xml8p = dump("08c-before-apply")
+                n8p = parse_nodes(xml8p)
+                ap = find_tap(n8p, "Apply", exact=True)
+                if ap is None:
+                    ap = find_tap(n8p, "Terapkan", exact=True)
+                if ap is not None:
+                    if tap_node(ap):
+                        apply_tapped = True
+                        log("TAP Apply on Translate screen")
+                    else:
+                        log("Apply tap REFUSED (nav-bar zone) — see tap_node log")
+                else:
+                    log("Apply button NOT FOUND (maybe already saved?)")
+                sleep(2)
+                xml8d = dump("08d-after-apply")
+                shot("08d-after-apply")
+                n8d = parse_nodes(xml8d)
+                log("AFTER-APPLY texts: " + " | ".join(all_texts(n8d)[:160]))
+                if on_tab_screen(n8d):
+                    # Screen closed to a tab screen — re-open the
+                    # settings and re-verify the saved state.
+                    if open_translate_settings():
+                        xml8e = dump("08e-reopen-translate")
+                        shot("08e-reopen-translate")
+                        n8e = parse_nodes(xml8e)
+                        auto2 = switch_checked(n8e, "Auto translation")
+                        goog2 = radio_selected(n8e, "Google")
+                        log(f"re-opened settings: auto={auto2} "
+                            f"Google selected={goog2}")
+                        persisted = bool(auto2 and goog2)
+                        persist_how = ("screen closed + re-opened: "
+                                       "auto ON + Google selected")
+                    else:
+                        persist_how = ("screen closed but settings "
+                                       "could not be re-opened")
+                else:
+                    apply_gone = not has_text(n8d, "Apply", exact=True)
+                    goog3 = radio_selected(n8d, "Google")
+                    persisted = bool(apply_gone and goog3)
+                    persist_how = (f"still on Translate screen: "
+                                   f"Apply gone={apply_gone} "
+                                   f"Google selected={goog3}")
+                log(f"persist check: persisted={persisted} ({persist_how})")
+            check("pilih-penerjemah-google",
+                  bool(auto_on and google_selected and apply_tapped
+                       and persisted and alive),
+                  f"auto_on={auto_on} Google selected={google_selected} "
+                  f"Apply tapped={apply_tapped} persisted={persisted} "
+                  f"({persist_how})")
+            # Leave stage 6 on a tab screen if we are still on the
+            # Translate screen — but NEVER Back blindly: dump first;
+            # only go back when the Translate screen is actually
+            # showing (v4's unconditional double safe_back could Back
+            # out of Profile and exit the app).
+            if budget_left():
+                xml6z = dump("08f-stage6-exit")
+                n6z = parse_nodes(xml6z)
+                if (has_text(n6z, "Auto translation", exact=False)
+                        and not on_tab_screen(n6z)):
+                    tap_header_back(n6z)  # Translate -> Profile
+                    sleep(1)
         else:
             check("pilih-penerjemah-google", False,
                   "row 'AI Translation Settings' not found")
             check("story-memory-layar-terbuka", False,
                   "Translate settings never opened")
-        safe_back()
 
     # ---------- Stage 7: buka bab via kartu contoh di Beranda ----------
     chapter_opened = False
+    home_unreachable = False
     if budget_left():
+        # v5 (run 6 lesson): VERIFY Home is really showing after
+        # go_tab — run 6 ignored go_tab's TAP MISS on the Translate
+        # screen (no bottom nav there) and dumped the wrong screen,
+        # cascading into 5 misleading GAGALs. If Home is not showing,
+        # back out via the header back button (Translate -> Profile)
+        # and try go_tab again (up to 2 backs); if it still fails,
+        # record ONE honest GAGAL and SKIP stage 7b entirely.
         go_tab(NAV_HOME)
         sleep(1)
         xml9 = dump("09-home-explore")
         shot("09-home-explore")
         n9 = parse_nodes(xml9)
-        log("HOME-EXPLORE texts: " + " | ".join(all_texts(n9)))
-        log("HOME-EXPLORE clickable: " + clickable_list(n9))
-        # Tap the Shadow Slave sample card (title is locale-independent).
-        card = find_tap(n9, "Shadow Slave", exact=False)
-        if card is None:
-            card = find_tap(n9, "Lord of the Mysteries", exact=False)
-        if card is not None:
-            tap_node(card)
-            sleep(4)
-            xml13 = dump("13-card-open")
-            shot("13-card-open")
-            n13 = parse_nodes(xml13)
-            log("CARD-OPEN texts: " + " | ".join(all_texts(n13)))
-            log("CARD-OPEN clickable: " + clickable_list(n13))
-            # v3: tapping the sample card opens the reader DIRECTLY (no
-            # chapter-list screen in between — run 4 dump 13 proves it:
-            # chapter title + body text + player bar). v2 Branch A
-            # wrongly required a node exactly "Chapter 1".
-            chapter_opened = is_reader_open(n13)
-            if chapter_opened:
-                # v3: dismiss the "No speech voice installed" dialog
-                # (Redroid has no TTS engine — not a crash) before the
-                # play/translate/picker steps, or it covers the screen.
-                if dismiss_tts_dialog(n13):
-                    sleep(2)
-                    xml13b = dump("13b-reader")
-                    shot("13b-reader")
-                    n13b = parse_nodes(xml13b)
-                    log("READER texts: " + " | ".join(all_texts(n13b)[:160]))
-                    chapter_opened = is_reader_open(n13b)
-            alive, _ = pid_alive()
-            chapter_opened = bool(chapter_opened and alive)
-            check("buka-bab-tanpa-crash", chapter_opened,
-                  "reader open (title + body + player bar)"
-                  if chapter_opened else
-                  "card tap did not reach the reader; see 13-card-open dump")
+        for _attempt in range(2):
+            if is_home_screen(n9):
+                break
+            log("stage 7: Home NOT shown after go_tab — backing out "
+                "via header back, then go_tab again")
+            tap_header_back(n9)
+            sleep(1)
+            go_tab(NAV_HOME)
+            sleep(1)
+            xml9 = dump("09-home-explore")
+            shot("09-home-explore")
+            n9 = parse_nodes(xml9)
+        if not is_home_screen(n9):
+            check("kembali-ke-beranda", False,
+                  "could not return to Home after go_tab + header back "
+                  "(x2) + go_tab; stage 7b skipped")
+            home_unreachable = True
+            log("HOME-EXPLORE texts: " + " | ".join(all_texts(n9)))
         else:
-            check("buka-bab-tanpa-crash", False,
-                  "sample card not found on Home (no Shadow Slave / LotM card)")
+            log("HOME-EXPLORE texts: " + " | ".join(all_texts(n9)))
+            log("HOME-EXPLORE clickable: " + clickable_list(n9))
+            # Tap the Shadow Slave sample card (title is locale-independent).
+            card = find_tap(n9, "Shadow Slave", exact=False)
+            if card is None:
+                card = find_tap(n9, "Lord of the Mysteries", exact=False)
+            if card is not None:
+                tap_node(card)
+                sleep(4)
+                xml13 = dump("13-card-open")
+                shot("13-card-open")
+                n13 = parse_nodes(xml13)
+                log("CARD-OPEN texts: " + " | ".join(all_texts(n13)))
+                log("CARD-OPEN clickable: " + clickable_list(n13))
+                # v3: tapping the sample card opens the reader DIRECTLY (no
+                # chapter-list screen in between — run 4 dump 13 proves it:
+                # chapter title + body text + player bar). v2 Branch A
+                # wrongly required a node exactly "Chapter 1".
+                chapter_opened = is_reader_open(n13)
+                if chapter_opened:
+                    # v3: dismiss the "No speech voice installed" dialog
+                    # (Redroid has no TTS engine — not a crash) before the
+                    # play/translate/picker steps, or it covers the screen.
+                    if dismiss_tts_dialog(n13):
+                        sleep(2)
+                        xml13b = dump("13b-reader")
+                        shot("13b-reader")
+                        n13b = parse_nodes(xml13b)
+                        log("READER texts: " + " | ".join(all_texts(n13b)[:160]))
+                        chapter_opened = is_reader_open(n13b)
+                alive, _ = pid_alive()
+                chapter_opened = bool(chapter_opened and alive)
+                check("buka-bab-tanpa-crash", chapter_opened,
+                      "reader open (title + body + player bar)"
+                      if chapter_opened else
+                      "card tap did not reach the reader; see 13-card-open dump")
+            else:
+                check("buka-bab-tanpa-crash", False,
+                      "sample card not found on Home (no Shadow Slave / LotM card)")
 
     # ---------- Stage 7b: terjemah (observasi) + putar + rewrite + voice picker ----------
     if chapter_opened and budget_left():
@@ -990,11 +1301,15 @@ def main():
         else:
             check("voice-picker-tanpa-banner", False,
                   "Options button not found in reader")
-    elif budget_left():
+    elif budget_left() and not home_unreachable:
         check("bab-terjemah-google", False, "chapter never opened")
         check("bab-putar-tanpa-crash", False, "chapter never opened")
         check("rewrite-promo-tanpa-paywall", False, "chapter never opened")
         check("voice-picker-tanpa-banner", False, "chapter never opened")
+    else:
+        # v5: Home unreachable (see kembali-ke-beranda) or budget out —
+        # stage 7b is SKIPPED, not recorded as 4 misleading GAGALs.
+        log("stage 7b SKIPPED (Home unreachable or budget out)")
 
     # ---------- Stage 8: final logcat + summary ----------
     alive, pid = pid_alive()
