@@ -160,6 +160,7 @@ jobs:
           REASON=""
           PKG=""
           PID=""
+          MAIN_PID=""
           FATAL=0
 
           echo "== Download APK =="
@@ -267,27 +268,44 @@ jobs:
                 else
                   echo "could not resolve launcher activity for $PKG" > launch.log
                 fi
+                # Capture the MAIN pid NOW (right after launch): the game can die
+                # during the wait below and Android may start a same-named service
+                # process afterwards (run 6: game pid 1993 SIGSEGV at 12s, a Firebase
+                # service pid 2314 took its place — pidof then returns the WRONG pid).
+                MAIN_PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+                echo "main pid at launch: ${MAIN_PID:-none}"
                 echo "Waiting ${WAIT}s..."
                 sleep "$WAIT"
                 echo "== Screenshot + logcat =="
                 adb -s "$DEVICE" exec-out screencap -p > screenshot.png || true
                 adb -s "$DEVICE" logcat -d > logcat.txt || true
-                PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
+                PID="$MAIN_PID"
+                MAIN_ALIVE=0
+                if [ -n "$MAIN_PID" ]; then
+                  if adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$MAIN_PID"; then
+                    MAIN_ALIVE=1
+                  fi
+                fi
                 if grep -q "FATAL EXCEPTION" logcat.txt; then
                   FATAL=1
                 fi
-                if [ -n "$PID" ] && [ "$FATAL" = "0" ]; then
-                  VERDICT="RUNNING"
-                  REASON="process $PKG alive (pid $PID), no fatal exception in logcat"
-                else
+                DEATH=$(grep -E "Process $MAIN_PID exited due to signal|Process .*\(pid $MAIN_PID\) has died" logcat.txt 2>/dev/null | head -n 1 || true)
+                if [ "$MAIN_ALIVE" = "0" ]; then
                   VERDICT="CRASHED"
-                  REASON="pid='${PID:-gone}' fatal_exception=$FATAL (see logcat.txt, screenshot.png)"
+                  REASON="main process pid ${MAIN_PID:-gone} died before verdict${DEATH:+ — $DEATH} (see logcat.txt, screenshot.png)"
+                elif [ "$FATAL" = "1" ]; then
+                  VERDICT="CRASHED"
+                  REASON="main process pid $MAIN_PID alive but FATAL EXCEPTION in logcat"
+                else
+                  VERDICT="RUNNING"
+                  REASON="main process $PKG alive (pid $MAIN_PID), no fatal exception in logcat"
                 fi
               fi
             fi
           fi
 
           echo "${PKG:-}" > pkg.txt
+          echo "${MAIN_PID:-}" > pid.txt
           {
             echo "$VERDICT"
             echo "package: ${PKG:-none}"
@@ -310,9 +328,13 @@ jobs:
             echo "No package recorded, skipping Frida test" >> frida-test.log
             exit 0
           fi
-          PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
+          PID=$(cat pid.txt 2>/dev/null | tr -d '\r\n')
           if [ -z "$PID" ]; then
-            echo "Process $PKG is not running, skipping Frida test" >> frida-test.log
+            echo "No main pid recorded (launch failed?), skipping Frida test" >> frida-test.log
+            exit 0
+          fi
+          if ! adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$PID"; then
+            echo "Main process $PKG (pid $PID) died before the Frida step (game crashed — see verdict.txt/logcat.txt), NOT attaching to any replacement process" >> frida-test.log
             exit 0
           fi
           echo "Process $PKG alive (pid $PID), downloading test script" >> frida-test.log
@@ -346,8 +368,11 @@ jobs:
           echo "== After Frida: screenshot + logcat =="
           adb -s "$DEVICE" exec-out screencap -p > screenshot-frida.png || true
           adb -s "$DEVICE" logcat -d > logcat-frida.txt || true
-          PID2=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
-          echo "process after frida: pid=${PID2:-gone}" >> frida-test.log
+          if adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$PID"; then
+            echo "process after frida: pid=$PID alive" >> frida-test.log
+          else
+            echo "process after frida: pid=$PID GONE" >> frida-test.log
+          fi
           grep -c '^\[PASS\]' frida-test.log | xargs echo "PASS lines:" >> frida-test.log || true
           grep -c '^\[FAIL\]' frida-test.log | xargs echo "FAIL lines:" >> frida-test.log || true
           grep -c 'FRIDA-TEST-DONE' frida-test.log | xargs echo "FRIDA-TEST-DONE lines:" >> frida-test.log || true
@@ -366,6 +391,7 @@ jobs:
             install.log
             launch.log
             pkg.txt
+            pid.txt
             frida-test.log
             frida-test.js
           if-no-files-found: warn
