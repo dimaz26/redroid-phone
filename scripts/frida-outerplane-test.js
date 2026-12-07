@@ -16,6 +16,11 @@
 // base address; exports/ranges are INSTANCE methods on that object
 // (mod.getExportByName / mod.findExportByName / mod.enumerateRanges);
 // cross-module export lookup is Module.findGlobalExportByName(name).
+// NativePointer.toNumber() does NOT exist in current Frida (verified
+// locally: TypeError) — use parseInt(ptr.toString(), 16) via ptrNum().
+// (UInt64.toNumber() DOES exist — the T5 assemblies count uses it fine.)
+// Module.enumerateRanges() REQUIRES a protection argument — no-arg call
+// throws "Error: missing argument".
 (function () {
     'use strict';
     var PASS = 0, FAIL = 0;
@@ -23,6 +28,7 @@
     function bad(name, detail) { FAIL++; console.log('[FAIL] ' + name + (detail ? ' :: ' + detail : '')); }
     function check(name, cond, detail) { if (cond) ok(name, detail); else bad(name, detail); }
     function hex(b) { var s = ''; for (var i = 0; i < b.length; i++) s += ('0' + b[i].toString(16)).slice(-2); return s; }
+    function ptrNum(p) { return parseInt(p.toString(), 16); } // NativePointer -> JS number (no .toNumber() in current Frida)
 
     console.log('[*] frida-outerplane-test start, pid=' + Process.id + ' arch=' + Process.arch + ' platform=' + Process.platform);
 
@@ -50,7 +56,7 @@
     // ---- T1: pointer arithmetic + read/write (thread: Pointer Arithmetics) ----
     try {
         var a = libil2cpp.add(0x5);
-        check('T1 ptr add', a.equals(libil2cpp.add(5)) && a.sub(libil2cpp).toNumber() === 5, a.toString());
+        check('T1 ptr add', a.equals(libil2cpp.add(5)) && ptrNum(a.sub(libil2cpp)) === 5, a.toString());
         var magic = libil2cpp.readByteArray(4);
         var m = new Uint8Array(magic);
         check('T1 read ELF magic', m[0] === 0x7f && m[1] === 0x45 && m[2] === 0x4c && m[3] === 0x46, hex(m));
@@ -63,7 +69,7 @@
     var domainGetAddr = null;
     try {
         domainGetAddr = il2cppMod.getExportByName('il2cpp_domain_get');
-        var rva = domainGetAddr.sub(libil2cpp).toNumber();
+        var rva = ptrNum(domainGetAddr.sub(libil2cpp));
         check('T2 getExportByName il2cpp_domain_get', true, domainGetAddr.toString() + ' rva=0x' + rva.toString(16));
         check('T2 rva matches static readelf (0x2232240)', rva === 0x2232240, 'rva=0x' + rva.toString(16));
     } catch (e) { bad('T2 getExportByName il2cpp_domain_get', '' + e); }
@@ -84,7 +90,10 @@
         var domain2 = domainGet2();
         check('T4 NativeFunction base+offset same result', domain.equals(domain2), 'domain2=' + domain2);
         var threadCurrent = new NativeFunction(il2cppMod.getExportByName('il2cpp_thread_current'), 'pointer', []);
-        check('T4 il2cpp_thread_current non-null', !threadCurrent().isNull(), 'thread=' + threadCurrent());
+        var curThread = threadCurrent();
+        // null is EXPECTED here: the Frida agent thread is not attached to the
+        // IL2CPP runtime yet — il2cpp_thread_attach (T5) is the remedy.
+        ok('T4 il2cpp_thread_current callable (null before attach = expected)', 'thread=' + curThread);
     } catch (e) { bad('T4 NativeFunction', '' + e); }
 
     // ---- T5: resolve a real IL2CPP method via il2cpp API (PoisonModz pattern) ----
@@ -112,7 +121,7 @@
         var method = getMethod(klass, Memory.allocUtf8String('get_timeScale'), 0);
         check('T5 method get_timeScale found', !method.isNull(), 'method=' + method);
         timeScalePtr = method.readPointer(); // MethodInfo->methodPointer is the first qword
-        timeScaleRva = timeScalePtr.sub(libil2cpp).toNumber();
+        timeScaleRva = ptrNum(timeScalePtr.sub(libil2cpp));
         check('T5 methodPointer in libil2cpp range', timeScaleRva > 0 && timeScaleRva < 0x6000000, 'ptr=' + timeScalePtr + ' rva=0x' + timeScaleRva.toString(16));
         var getTimeScale = new NativeFunction(timeScalePtr, 'float', []);
         var ts = getTimeScale();
@@ -201,7 +210,7 @@
         var ranges = Process.enumerateRanges({ protection: 'r--', coalesce: true });
         var scanned = 0, found = 0;
         var pattern = '66 72 69 65 6e 64 43 6f 75 6e 74'; // "FriendCount" (thread's exact pattern)
-        var libRanges = il2cppMod.enumerateRanges();
+        var libRanges = il2cppMod.enumerateRanges('r--');
         for (var r = 0; r < libRanges.length; r++) {
             if (libRanges[r].protection.indexOf('r') !== 0) continue;
             scanned++;
