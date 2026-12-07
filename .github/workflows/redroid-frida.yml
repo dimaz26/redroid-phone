@@ -322,15 +322,27 @@ jobs:
           fi
           wc -c frida-test.js >> frida-test.log
           echo "== Install frida-tools 14.13.2 (pairs with gadget 17.27.4) =="
-          python3 -m pip install --quiet --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || pip3 install --quiet --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || true
+          echo "--- frida before install (a preinstalled newer frida shadows the pin) ---" >> frida-test.log
+          which -a frida >> frida-test.log 2>&1 || true
+          frida --version >> frida-test.log 2>&1 || echo "no frida on PATH before install" >> frida-test.log
+          python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || echo "frida-tools not installed before" >> frida-test.log
+          python3 -m pip install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || pip3 install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || echo "pip install frida-tools==14.13.2 FAILED (both attempts)" >> frida-test.log
+          echo "--- frida after install (must be 17.27.4 = tools 14.13.2) ---" >> frida-test.log
+          which -a frida >> frida-test.log 2>&1 || true
           frida --version >> frida-test.log 2>&1 || true
+          python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || true
           echo "== Forward gadget port 27042 =="
           adb -s "$DEVICE" forward tcp:27042 tcp:27042 >> frida-test.log 2>&1 || true
           sleep 2
           echo "== frida-ps (gadget must list the game process) =="
           timeout 30 frida-ps -H 127.0.0.1:27042 >> frida-test.log 2>&1 || echo "frida-ps failed or timed out" >> frida-test.log
           echo "== Run Frida test script (150s cap) =="
-          timeout 150 frida -H 127.0.0.1:27042 -n "$PKG" -l frida-test.js >> frida-test.log 2>&1 || echo "frida run ended with code $? (timeout 124 is expected: the script prints FRIDA-TEST-DONE then stays attached)" >> frida-test.log
+          echo "Attaching by PID $PID (gadget process shows as 'Gadget', NOT the package name — '-n <pkg>' fails with 'unable to find process')" >> frida-test.log
+          timeout 150 frida -H 127.0.0.1:27042 -p "$PID" -l frida-test.js >> frida-test.log 2>&1 || echo "frida attach by PID ended with code $? (124 = timeout after script stayed attached, expected)" >> frida-test.log
+          if ! grep -q 'FRIDA-TEST-DONE' frida-test.log; then
+            echo "PID attach did not finish the script, fallback: -n Gadget" >> frida-test.log
+            timeout 150 frida -H 127.0.0.1:27042 -n Gadget -l frida-test.js >> frida-test.log 2>&1 || echo "frida fallback attach ended with code $? (timeout 124 is expected: the script prints FRIDA-TEST-DONE then stays attached)" >> frida-test.log
+          fi
           echo "== After Frida: screenshot + logcat =="
           adb -s "$DEVICE" exec-out screencap -p > screenshot-frida.png || true
           adb -s "$DEVICE" logcat -d > logcat-frida.txt || true
