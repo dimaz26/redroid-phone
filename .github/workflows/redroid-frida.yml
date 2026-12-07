@@ -327,7 +327,7 @@ jobs:
           frida --version >> frida-test.log 2>&1 || echo "no frida on PATH before install" >> frida-test.log
           python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || echo "frida-tools not installed before" >> frida-test.log
           python3 -m pip install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || pip3 install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || echo "pip install frida-tools==14.13.2 FAILED (both attempts)" >> frida-test.log
-          echo "--- frida after install (must be 17.27.4 = tools 14.13.2) ---" >> frida-test.log
+          echo "--- frida after install (fresh pip gives core 17.31.0: tools 14.13.2 allows frida>=17.26,<18 — fine, gadget is 17.27.4) ---" >> frida-test.log
           which -a frida >> frida-test.log 2>&1 || true
           frida --version >> frida-test.log 2>&1 || true
           python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || true
