@@ -7,6 +7,15 @@
 //   - Memory.patchCode on libc getpid (restored right after, verified)
 //   - Interceptor.replace on libc getuid (reverted right after, verified)
 // No game state is changed, no login, no mod feature is activated.
+//
+// API CORRECTIONS (runs 2+4): the thread's Module.getBaseAddress /
+// Module.findBaseAddress / Module.getExportByName / Module.findExportByName /
+// Module.enumerateRanges do NOT exist in current Frida (verified locally on
+// frida 17.27.4: typeof === 'undefined'). Modern equivalents used here:
+// Process.findModuleByName(name) -> Module object (or null), .base for the
+// base address; exports/ranges are INSTANCE methods on that object
+// (mod.getExportByName / mod.findExportByName / mod.enumerateRanges);
+// cross-module export lookup is Module.findGlobalExportByName(name).
 (function () {
     'use strict';
     var PASS = 0, FAIL = 0;
@@ -18,16 +27,22 @@
     console.log('[*] frida-outerplane-test start, pid=' + Process.id + ' arch=' + Process.arch + ' platform=' + Process.platform);
 
     // ---- T0: modules ----
-    var libil2cpp = null, libunity = null, libpoison = null;
-    for (var t = 0; t < 30 && !libil2cpp; t++) {
-        libil2cpp = Module.findBaseAddress('libil2cpp.so');
-        if (!libil2cpp) { /* libil2cpp not loaded yet */ }
-        // sleep 1s without blocking the event loop badly: use a busy wait via Thread.sleep
-        if (!libil2cpp) Thread.sleep(1);
+    // (see header: Module.getBaseAddress / findBaseAddress do not exist in
+    // current Frida — use Process.findModuleByName + .base instead.)
+    function modBase(name) { var m = Process.findModuleByName(name); return m ? m.base : null; }
+    var il2cppMod = null, libil2cpp = null, libunity = null, libpoison = null;
+    // Retry is capped at 5s on purpose: the frida CLI kills a script whose
+    // top-level evaluation runs longer than its 30s load timeout ("Failed to
+    // load script: timeout was reached"). libil2cpp is already loaded by the
+    // time we attach (game launched ~2 min earlier), so 5s is ample.
+    for (var t = 0; t < 5 && !il2cppMod; t++) {
+        il2cppMod = Process.findModuleByName('libil2cpp.so');
+        if (!il2cppMod) Thread.sleep(1);
     }
-    libunity = Module.findBaseAddress('libunity.so');
-    libpoison = Module.findBaseAddress('libPoisonModz.so');
-    check('T0 libil2cpp.so loaded', !!libil2cpp, libil2cpp ? libil2cpp.toString() : 'null after 30s');
+    libil2cpp = il2cppMod ? il2cppMod.base : null;
+    libunity = modBase('libunity.so');
+    libpoison = modBase('libPoisonModz.so');
+    check('T0 libil2cpp.so loaded', !!libil2cpp, libil2cpp ? libil2cpp.toString() : 'null after 5s');
     check('T0 libunity.so loaded', !!libunity, libunity ? libunity.toString() : 'null');
     check('T0 libPoisonModz.so loaded', !!libpoison, libpoison ? libpoison.toString() : 'null');
     if (!libil2cpp) { console.log('[FAIL] T0 abort: libil2cpp.so never loaded, rest skipped'); console.log('FRIDA-TEST-DONE PASS=' + PASS + ' FAIL=' + FAIL); return; }
@@ -47,7 +62,7 @@
     // ---- T2: offset via export (thread: Module.getExportByName) ----
     var domainGetAddr = null;
     try {
-        domainGetAddr = Module.getExportByName('libil2cpp.so', 'il2cpp_domain_get');
+        domainGetAddr = il2cppMod.getExportByName('il2cpp_domain_get');
         var rva = domainGetAddr.sub(libil2cpp).toNumber();
         check('T2 getExportByName il2cpp_domain_get', true, domainGetAddr.toString() + ' rva=0x' + rva.toString(16));
         check('T2 rva matches static readelf (0x2232240)', rva === 0x2232240, 'rva=0x' + rva.toString(16));
@@ -68,18 +83,18 @@
         var domainGet2 = new NativeFunction(libil2cpp.add(0x2232240), 'pointer', []);
         var domain2 = domainGet2();
         check('T4 NativeFunction base+offset same result', domain.equals(domain2), 'domain2=' + domain2);
-        var threadCurrent = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_thread_current'), 'pointer', []);
+        var threadCurrent = new NativeFunction(il2cppMod.getExportByName('il2cpp_thread_current'), 'pointer', []);
         check('T4 il2cpp_thread_current non-null', !threadCurrent().isNull(), 'thread=' + threadCurrent());
     } catch (e) { bad('T4 NativeFunction', '' + e); }
 
     // ---- T5: resolve a real IL2CPP method via il2cpp API (PoisonModz pattern) ----
     var timeScalePtr = null, timeScaleRva = 0;
     try {
-        var domainGetAssemblies = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_domain_get_assemblies'), 'pointer', ['pointer', 'pointer']);
-        var assemblyGetImage = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_assembly_get_image'), 'pointer', ['pointer']);
-        var classFromName = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_class_from_name'), 'pointer', ['pointer', 'pointer', 'pointer']);
-        var getMethod = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_class_get_method_from_name'), 'pointer', ['pointer', 'pointer', 'int']);
-        var threadAttach = new NativeFunction(Module.getExportByName('libil2cpp.so', 'il2cpp_thread_attach'), 'pointer', ['pointer']);
+        var domainGetAssemblies = new NativeFunction(il2cppMod.getExportByName('il2cpp_domain_get_assemblies'), 'pointer', ['pointer', 'pointer']);
+        var assemblyGetImage = new NativeFunction(il2cppMod.getExportByName('il2cpp_assembly_get_image'), 'pointer', ['pointer']);
+        var classFromName = new NativeFunction(il2cppMod.getExportByName('il2cpp_class_from_name'), 'pointer', ['pointer', 'pointer', 'pointer']);
+        var getMethod = new NativeFunction(il2cppMod.getExportByName('il2cpp_class_get_method_from_name'), 'pointer', ['pointer', 'pointer', 'int']);
+        var threadAttach = new NativeFunction(il2cppMod.getExportByName('il2cpp_thread_attach'), 'pointer', ['pointer']);
         var attached = threadAttach(domain);
         check('T5 il2cpp_thread_attach', !attached.isNull(), 'thread=' + attached);
         var sizePtr = Memory.alloc(8); sizePtr.writeU64(0);
@@ -107,8 +122,8 @@
     // ---- T6: Interceptor.attach on eglSwapBuffers (hot function) + get_timeScale ----
     var swapCount = 0;
     try {
-        var eglSwap = Module.findExportByName(null, 'eglSwapBuffers');
-        if (eglSwap === null) eglSwap = Module.getExportByName('libEGL.so', 'eglSwapBuffers');
+        var eglSwap = Module.findGlobalExportByName('eglSwapBuffers');
+        if (eglSwap === null) { var eglMod = Process.findModuleByName('libEGL.so'); if (eglMod) eglSwap = eglMod.getExportByName('eglSwapBuffers'); }
         check('T6 eglSwapBuffers found', eglSwap !== null, eglSwap ? eglSwap.toString() : 'null');
         Interceptor.attach(eglSwap, {
             onEnter: function (args) {
@@ -139,17 +154,23 @@
 
     // ---- T7: Memory.patchCode ARM64 on libc getpid (thread: patch code) ----
     try {
-        var getpidAddr = Module.findExportByName(null, 'getpid');
-        if (getpidAddr === null) getpidAddr = Module.getExportByName('libc.so', 'getpid');
+        var getpidAddr = Module.findGlobalExportByName('getpid');
+        if (getpidAddr === null) { var libcMod = Process.findModuleByName('libc.so'); if (libcMod) getpidAddr = libcMod.getExportByName('getpid'); }
         var getpid = new NativeFunction(getpidAddr, 'int', []);
         var realPid = getpid();
         check('T7 getpid before patch == Process.id', realPid === Process.id, 'pid=' + realPid);
         var origBytes = getpidAddr.readByteArray(8);
         Memory.patchCode(getpidAddr, 8, function (code) {
-            var w = new Arm64Writer(code, { pc: getpidAddr });
-            w.putInstruction(0xD280A720); // movz w0, #0x539 (1337)
-            w.putInstruction(0xD65F03C0); // ret
-            w.flush();
+            if (typeof Arm64Writer !== 'undefined') {
+                var w = new Arm64Writer(code, { pc: getpidAddr });
+                w.putInstruction(0xD280A720); // movz w0, #0x539 (1337)
+                w.putInstruction(0xD65F03C0); // ret
+                w.flush();
+            } else {
+                // fallback: same two instructions as raw little-endian bytes
+                // (Arm64Writer is only defined on arm64 targets)
+                code.writeByteArray([0x20, 0xA7, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6]);
+            }
         });
         var patched = getpid();
         check('T7 patchCode getpid returns 1337', patched === 1337, 'patched=' + patched);
@@ -160,8 +181,8 @@
 
     // ---- T8: Interceptor.replace on libc getuid (thread: Replace function) ----
     try {
-        var getuidAddr = Module.findExportByName(null, 'getuid');
-        if (getuidAddr === null) getuidAddr = Module.getExportByName('libc.so', 'getuid');
+        var getuidAddr = Module.findGlobalExportByName('getuid');
+        if (getuidAddr === null) { var libcMod2 = Process.findModuleByName('libc.so'); if (libcMod2) getuidAddr = libcMod2.getExportByName('getuid'); }
         var getuid = new NativeFunction(getuidAddr, 'int', []);
         var realUid = getuid();
         var cb = new NativeCallback(function () { return 1337; }, 'int', []);
@@ -180,7 +201,7 @@
         var ranges = Process.enumerateRanges({ protection: 'r--', coalesce: true });
         var scanned = 0, found = 0;
         var pattern = '66 72 69 65 6e 64 43 6f 75 6e 74'; // "FriendCount" (thread's exact pattern)
-        var libRanges = Module.enumerateRanges('libil2cpp.so');
+        var libRanges = il2cppMod.enumerateRanges();
         for (var r = 0; r < libRanges.length; r++) {
             if (libRanges[r].protection.indexOf('r') !== 0) continue;
             scanned++;
