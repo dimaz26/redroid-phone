@@ -350,7 +350,7 @@ jobs:
           echo "process after frida: pid=${PID2:-gone}" >> frida-test.log
           grep -c '^\[PASS\]' frida-test.log | xargs echo "PASS lines:" >> frida-test.log || true
           grep -c '^\[FAIL\]' frida-test.log | xargs echo "FAIL lines:" >> frida-test.log || true
-          grep 'FRIDA-TEST-DONE' frida-test.log >> frida-test.log || echo "FRIDA-TEST-DONE marker NOT found" >> frida-test.log
+          grep -c 'FRIDA-TEST-DONE' frida-test.log | xargs echo "FRIDA-TEST-DONE lines:" >> frida-test.log || true
 
       - name: Upload test artifacts
         if: always()
