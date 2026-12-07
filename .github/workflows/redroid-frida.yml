@@ -24,6 +24,11 @@
 #   - Overlay permission (SYSTEM_ALERT_WINDOW) granted with appops AFTER
 #     install and BEFORE launch (mod floating menu, Naruto run 5 lesson).
 #   - Google Drive links downloaded with gdown; plain HTTPS URLs use curl.
+#   - APKs over ~20 MB cannot be pushed with the contents API (82 MB whole
+#     and a 43 MB part both got HTTP 422; 20 MB parts pass) — split big APKs
+#     into 20 MB parts (.p00, .p01, …), push each part, dispatch with
+#     apk_url=<first part URL> + apk_parts=<count> + apk_sha256=<full sha>.
+#     The workflow reassembles the parts and verifies the SHA-256.
 #   - Frida client == gadget version: frida-tools 14.13.2 pairs with
 #     frida-gadget 17.27.4 (proven pair in the workshop). Pin the version.
 
@@ -33,8 +38,18 @@ on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: "Direct HTTPS URL of the Frida-gadget APK to test (public link, no login; Google Drive links are downloaded with gdown)"
+        description: "Direct HTTPS URL of the Frida-gadget APK to test (public link, no login; Google Drive links are downloaded with gdown). For a multi-part APK this is the FIRST part URL (…apk.p00) — see apk_parts."
         required: true
+        type: string
+      apk_parts:
+        description: "Number of split parts the APK was pushed in (1 = whole file). GitHub contents API rejects ~43 MB in one PUT, but 20 MB parts pass — so an 82 MB APK goes as 4×20 MB parts named .p00…p03 and the workflow reassembles them."
+        required: false
+        default: "1"
+        type: string
+      apk_sha256:
+        description: "Expected SHA-256 of the reassembled APK (checked after reassembly when apk_parts > 1)"
+        required: false
+        default: ""
         type: string
       frida_script_url:
         description: "Direct HTTPS URL of the Frida test script (.js)"
@@ -148,6 +163,38 @@ jobs:
           FATAL=0
 
           echo "== Download APK =="
+          PARTS="${{ inputs.apk_parts }}"
+          SHA_EXPECTED="${{ inputs.apk_sha256 }}"
+          if [ "${PARTS:-1}" -gt 1 ] 2>/dev/null; then
+            echo "Multi-part APK: $PARTS parts, first URL $APK_URL"
+            BASE="${APK_URL%??}"
+            rm -f app.apk
+            for i in $(seq 0 $((PARTS - 1))); do
+              SUFFIX=$(printf '%02d' "$i")
+              PART_URL="${BASE}${SUFFIX}"
+              echo "Downloading part $i: $PART_URL"
+              if ! curl -fsSL --retry 2 -o "app.apk.part${SUFFIX}" "$PART_URL"; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="curl could not download APK part $i ($PART_URL)"
+                break
+              fi
+            done
+            if [ "$VERDICT" = "UNKNOWN" ]; then
+              cat app.apk.part* > app.apk
+              rm -f app.apk.part*
+              if [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="reassembled APK is empty"
+              elif [ -n "$SHA_EXPECTED" ]; then
+                SHA_GOT=$(sha256sum app.apk | awk '{print $1}')
+                echo "SHA-256 reassembled: $SHA_GOT (expected $SHA_EXPECTED)"
+                if [ "$SHA_GOT" != "$SHA_EXPECTED" ]; then
+                  VERDICT="DOWNLOAD_FAILED"
+                  REASON="SHA-256 mismatch after reassembly ($SHA_GOT != $SHA_EXPECTED)"
+                fi
+              fi
+            fi
+          else
           case "$APK_URL" in
             *drive.google.com*)
               echo "Google Drive link detected, downloading with gdown"
@@ -174,6 +221,7 @@ jobs:
               fi
               ;;
           esac
+          fi
 
           if [ "$VERDICT" = "UNKNOWN" ]; then
             MAGIC=$(head -c 2 app.apk | od -An -tx1 | tr -d ' \n')
@@ -244,6 +292,7 @@ jobs:
             echo "$VERDICT"
             echo "package: ${PKG:-none}"
             echo "apk_url: $APK_URL"
+            echo "apk_parts: ${PARTS:-1}"
             echo "pid: ${PID:-gone}"
             echo "fatal_exception: $FATAL"
             echo "reason: $REASON"
