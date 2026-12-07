@@ -1,0 +1,314 @@
+# Redroid Phone — Frida recipe test (AndroidRepublic §25.1 item 1)
+#
+# What one run does (one run = one disposable ARM64 phone):
+#
+#   1. Boots Redroid 13 (64-bit-only) ARM64 in Docker on a GitHub-hosted ARM64 runner.
+#   2. Downloads the FRIDA-GADGET APK from the URL given at dispatch time.
+#   3. Installs it, grants overlay permission, launches it, waits.
+#   4. Forwards the gadget port (27042) and runs the Frida test script
+#      against the live game process; captures frida-test.log.
+#   5. Uploads screenshot.png, logcat.txt, verdict.txt, install.log,
+#      launch.log, frida-test.log as artifacts.
+#
+# The run stays GREEN even when the app crashes or a Frida check fails —
+# a crash / failed check is a test RESULT, not a workflow failure.
+# Read frida-test.log + verdict.txt in the artifacts.
+#
+# Facts this file relies on (same rig as redroid-phone.yml, 2026-11-29):
+#   - Runner label `ubuntu-24.04-arm`: 4 vCPU, 16 GB RAM, 14 GB SSD, free/unlimited (public repo).
+#   - Image `redroid/redroid:13.0.0_64only-latest` (no `13.0.0-arm64` tag).
+#   - binder PROVEN working on the GitHub ARM runner; ashmem NOT available,
+#     fallback androidboot.use_memfd=true.
+#   - Launch uses `am start`, NOT `monkey` (monkey silently fails on Redroid).
+#   - The ARM64 runner image does NOT ship the Android SDK; adb comes from apt.
+#   - Overlay permission (SYSTEM_ALERT_WINDOW) granted with appops AFTER
+#     install and BEFORE launch (mod floating menu, Naruto run 5 lesson).
+#   - Google Drive links downloaded with gdown; plain HTTPS URLs use curl.
+#   - Frida client == gadget version: frida-tools 14.13.2 pairs with
+#     frida-gadget 17.27.4 (proven pair in the workshop). Pin the version.
+
+name: Redroid Phone — Frida test
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Direct HTTPS URL of the Frida-gadget APK to test (public link, no login; Google Drive links are downloaded with gdown)"
+        required: true
+        type: string
+      frida_script_url:
+        description: "Direct HTTPS URL of the Frida test script (.js)"
+        required: false
+        default: "https://raw.githubusercontent.com/dimaz26/redroid-phone/main/scripts/frida-outerplane-test.js"
+        type: string
+      wait_seconds:
+        description: "Seconds to wait after launch before the Frida step"
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  frida-test:
+    name: Boot Redroid ARM64 and run Frida test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
+      DEVICE: localhost:5555
+    steps:
+      - name: Show runner info
+        run: |
+          uname -a
+          uname -m
+          df -h
+          free -h
+          docker version
+
+      - name: Install adb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq android-tools-adb curl python3-pip
+          adb version
+
+      - name: Load binder / ashmem kernel modules
+        run: |
+          set -e
+          echo "== kernel: $(uname -r) =="
+          sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" \
+            || echo "WARN: linux-modules-extra install failed, trying modprobe anyway"
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          USE_MEMFD=false
+          if ! sudo modprobe ashmem_linux 2>/dev/null; then
+            echo "ashmem_linux not available, will use memfd instead"
+            USE_MEMFD=true
+          fi
+          echo "USE_MEMFD=$USE_MEMFD" >> "$GITHUB_ENV"
+          if [ ! -e /dev/binder ]; then
+            sudo mkdir -p /dev/binderfs
+            sudo mount -t binder binder /dev/binderfs || true
+          fi
+          echo "== binder devices =="
+          ls -l /dev/binder* /dev/binderfs/ 2>/dev/null || true
+          lsmod | grep -E 'binder|ashmem' || true
+          if [ ! -e /dev/binder ] && [ ! -e /dev/binderfs/binder ]; then
+            echo "::error::No binder interface found (/dev/binder or /dev/binderfs/binder). Redroid cannot boot on this kernel."
+            exit 1
+          fi
+
+      - name: Start Redroid
+        run: |
+          set -e
+          ARGS="androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320"
+          if [ "${USE_MEMFD:-false}" = "true" ]; then
+            ARGS="$ARGS androidboot.use_memfd=true"
+          fi
+          echo "Starting $REDROID_IMAGE with: $ARGS"
+          docker run -d --rm --name redroid --privileged \
+            --pull always \
+            -v "$PWD/redroid-data:/data" \
+            -p 5555:5555 \
+            "$REDROID_IMAGE" $ARGS
+          sleep 5
+          docker ps
+
+      - name: Wait for boot
+        run: |
+          set -e
+          echo "Waiting for Redroid to boot (up to 5 min)..."
+          BOOT_OK=""
+          for i in $(seq 1 60); do
+            adb connect "$DEVICE" >/dev/null 2>&1 || true
+            BOOT=$(adb -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$BOOT" = "1" ]; then
+              BOOT_OK=1
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$BOOT_OK" ]; then
+            echo "::error::Redroid did not boot within 5 minutes"
+            docker logs redroid 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+          adb -s "$DEVICE" wait-for-device
+          echo "Android $(adb -s "$DEVICE" shell getprop ro.build.version.release | tr -d '\r') is up."
+          adb -s "$DEVICE" logcat -c
+
+      - name: Download, install, launch, verdict
+        run: |
+          APK_URL="${{ inputs.apk_url }}"
+          WAIT="${{ inputs.wait_seconds }}"
+          VERDICT="UNKNOWN"
+          REASON=""
+          PKG=""
+          PID=""
+          FATAL=0
+
+          echo "== Download APK =="
+          case "$APK_URL" in
+            *drive.google.com*)
+              echo "Google Drive link detected, downloading with gdown"
+              python3 -m pip install --quiet --break-system-packages gdown \
+                || pip3 install --quiet --break-system-packages gdown
+              FILE_ID=$(echo "$APK_URL" | grep -oE '(id=|/d/)[A-Za-z0-9_-]+' | sed 's/^id=//; s|^/d/||' | head -n 1)
+              if [ -n "$FILE_ID" ]; then
+                gdown "$FILE_ID" -O app.apk || true
+              else
+                gdown "$APK_URL" -O app.apk || true
+              fi
+              if [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="gdown could not download the Drive APK URL"
+              fi
+              ;;
+            *)
+              if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="curl could not download the APK URL"
+              elif [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="downloaded file is empty"
+              fi
+              ;;
+          esac
+
+          if [ "$VERDICT" = "UNKNOWN" ]; then
+            MAGIC=$(head -c 2 app.apk | od -An -tx1 | tr -d ' \n')
+            if [ "$MAGIC" != "504b" ]; then
+              VERDICT="DOWNLOAD_FAILED"
+              REASON="downloaded file is not an APK (missing ZIP header)"
+            fi
+          fi
+
+          if [ "$VERDICT" = "UNKNOWN" ]; then
+            echo "== Packages before install =="
+            adb -s "$DEVICE" shell pm list packages -3 | tr -d '\r' | sort > packages_before.txt
+            echo "== Install APK ($(du -h app.apk | cut -f1)) =="
+            INSTALL_OK=0
+            if adb -s "$DEVICE" install -r app.apk > install.log 2>&1; then
+              if grep -q "Success" install.log; then
+                INSTALL_OK=1
+              fi
+            fi
+            if [ "$INSTALL_OK" != "1" ]; then
+              VERDICT="INSTALL_FAILED"
+              REASON="adb install failed (see install.log)"
+            else
+              adb -s "$DEVICE" shell pm list packages -3 | tr -d '\r' | sort > packages_after.txt
+              PKG=$(comm -13 packages_before.txt packages_after.txt | head -n 1 | sed 's/^package://')
+              if [ -z "$PKG" ]; then
+                COUNT=$(wc -l < packages_after.txt)
+                if [ "$COUNT" = "1" ]; then
+                  PKG=$(sed 's/^package://' packages_after.txt | head -n 1)
+                fi
+              fi
+              if [ -z "$PKG" ]; then
+                VERDICT="INSTALL_FAILED"
+                REASON="install reported success but no new package appeared (see install.log)"
+              else
+                echo "== Grant overlay permission BEFORE launch =="
+                adb -s "$DEVICE" shell appops set --uid "$PKG" SYSTEM_ALERT_WINDOW allow 2>&1 || true
+                adb -s "$DEVICE" shell appops get --uid "$PKG" SYSTEM_ALERT_WINDOW 2>&1 || true
+                echo "== Launch $PKG (am start, not monkey) =="
+                ACTIVITY=$(adb -s "$DEVICE" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$PKG" 2>/dev/null | tr -d '\r' | grep '/' | tail -n 1 | tr -d ' ')
+                if [ -n "$ACTIVITY" ]; then
+                  adb -s "$DEVICE" shell am start -W -n "$ACTIVITY" > launch.log 2>&1 || true
+                else
+                  echo "could not resolve launcher activity for $PKG" > launch.log
+                fi
+                echo "Waiting ${WAIT}s..."
+                sleep "$WAIT"
+                echo "== Screenshot + logcat =="
+                adb -s "$DEVICE" exec-out screencap -p > screenshot.png || true
+                adb -s "$DEVICE" logcat -d > logcat.txt || true
+                PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
+                if grep -q "FATAL EXCEPTION" logcat.txt; then
+                  FATAL=1
+                fi
+                if [ -n "$PID" ] && [ "$FATAL" = "0" ]; then
+                  VERDICT="RUNNING"
+                  REASON="process $PKG alive (pid $PID), no fatal exception in logcat"
+                else
+                  VERDICT="CRASHED"
+                  REASON="pid='${PID:-gone}' fatal_exception=$FATAL (see logcat.txt, screenshot.png)"
+                fi
+              fi
+            fi
+          fi
+
+          echo "${PKG:-}" > pkg.txt
+          {
+            echo "$VERDICT"
+            echo "package: ${PKG:-none}"
+            echo "apk_url: $APK_URL"
+            echo "pid: ${PID:-gone}"
+            echo "fatal_exception: $FATAL"
+            echo "reason: $REASON"
+          } > verdict.txt
+          cat verdict.txt
+
+      - name: Frida test
+        if: always()
+        run: |
+          PKG=$(cat pkg.txt 2>/dev/null | tr -d '\r\n')
+          SCRIPT_URL="${{ inputs.frida_script_url }}"
+          echo "== Frida test for package: ${PKG:-none} =="
+          echo "NO PROCESS (game not running)" > frida-test.log
+          if [ -z "$PKG" ]; then
+            echo "No package recorded, skipping Frida test" >> frida-test.log
+            exit 0
+          fi
+          PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
+          if [ -z "$PID" ]; then
+            echo "Process $PKG is not running, skipping Frida test" >> frida-test.log
+            exit 0
+          fi
+          echo "Process $PKG alive (pid $PID), downloading test script" >> frida-test.log
+          if ! curl -fsSL -o frida-test.js "$SCRIPT_URL"; then
+            echo "FAILED to download Frida script from $SCRIPT_URL" >> frida-test.log
+            exit 0
+          fi
+          wc -c frida-test.js >> frida-test.log
+          echo "== Install frida-tools 14.13.2 (pairs with gadget 17.27.4) =="
+          python3 -m pip install --quiet --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || pip3 install --quiet --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || true
+          frida --version >> frida-test.log 2>&1 || true
+          echo "== Forward gadget port 27042 =="
+          adb -s "$DEVICE" forward tcp:27042 tcp:27042 >> frida-test.log 2>&1 || true
+          sleep 2
+          echo "== frida-ps (gadget must list the game process) =="
+          timeout 30 frida-ps -H 127.0.0.1:27042 >> frida-test.log 2>&1 || echo "frida-ps failed or timed out" >> frida-test.log
+          echo "== Run Frida test script (150s cap) =="
+          timeout 150 frida -H 127.0.0.1:27042 -n "$PKG" -l frida-test.js >> frida-test.log 2>&1 || echo "frida run ended with code $? (timeout 124 is expected: the script prints FRIDA-TEST-DONE then stays attached)" >> frida-test.log
+          echo "== After Frida: screenshot + logcat =="
+          adb -s "$DEVICE" exec-out screencap -p > screenshot-frida.png || true
+          adb -s "$DEVICE" logcat -d > logcat-frida.txt || true
+          PID2=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)
+          echo "process after frida: pid=${PID2:-gone}" >> frida-test.log
+          grep -c '^\[PASS\]' frida-test.log | xargs echo "PASS lines:" >> frida-test.log || true
+          grep -c '^\[FAIL\]' frida-test.log | xargs echo "FAIL lines:" >> frida-test.log || true
+          grep 'FRIDA-TEST-DONE' frida-test.log >> frida-test.log || echo "FRIDA-TEST-DONE marker NOT found" >> frida-test.log
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-frida-${{ github.run_number }}
+          path: |
+            screenshot.png
+            screenshot-frida.png
+            logcat.txt
+            logcat-frida.txt
+            verdict.txt
+            install.log
+            launch.log
+            pkg.txt
+            frida-test.log
+            frida-test.js
+          if-no-files-found: warn
+
+      - name: Stop Redroid
+        if: always()
+        run: docker rm -f redroid || true
