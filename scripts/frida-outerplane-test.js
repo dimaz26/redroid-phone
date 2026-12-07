@@ -20,13 +20,13 @@
     // ---- T0: modules ----
     var libil2cpp = null, libunity = null, libpoison = null;
     for (var t = 0; t < 30 && !libil2cpp; t++) {
-        libil2cpp = Module.getBaseAddress('libil2cpp.so');
+        libil2cpp = Module.findBaseAddress('libil2cpp.so');
         if (!libil2cpp) { /* libil2cpp not loaded yet */ }
         // sleep 1s without blocking the event loop badly: use a busy wait via Thread.sleep
         if (!libil2cpp) Thread.sleep(1);
     }
-    libunity = Module.getBaseAddress('libunity.so');
-    libpoison = Module.getBaseAddress('libPoisonModz.so');
+    libunity = Module.findBaseAddress('libunity.so');
+    libpoison = Module.findBaseAddress('libPoisonModz.so');
     check('T0 libil2cpp.so loaded', !!libil2cpp, libil2cpp ? libil2cpp.toString() : 'null after 30s');
     check('T0 libunity.so loaded', !!libunity, libunity ? libunity.toString() : 'null');
     check('T0 libPoisonModz.so loaded', !!libpoison, libpoison ? libpoison.toString() : 'null');
