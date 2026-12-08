@@ -1,0 +1,429 @@
+# Redroid Phone — ImGui menu template test RUN 2 (AndroidRepublic §25.2.1)
+#
+# RUN 2 fixes run 1's tap error: run 1 tapped (56,168), computed for a
+# PORTRAIT 720x1280 screen, but the game runs LANDSCAPE 1280x720, so the
+# taps hit the PoisonModz floating icon instead of the Muffin title bar.
+# Run 1 still proved: libimgui loads (I0/I1 PASS), Dobby input hook
+# installs, overlay surface 1280x720 created, collapsed title bar
+# "@github.com/LaughingMuffin..." renders above the game, game stays alive.
+# Run 2's job: dismiss the "Viewing full screen" dialog, then tap the
+# Muffin collapse arrow (84,112) to EXPAND, then tap it again to COLLAPSE.
+# Tap coordinates below are HARDCODED for landscape 1280x720.
+#
+# What one run does (one run = one disposable ARM64 phone):
+#
+#   1. Boots Redroid 13 (64-bit-only) ARM64 in Docker on a GitHub-hosted ARM64 runner.
+#   2. Downloads the IMGUI-TEST APK from the URL given at dispatch time.
+#   3. Installs it, grants overlay permission, launches it, waits, screenshots + taps the menu toggle.
+#   4. Forwards the gadget port (27042) and runs the ImGui Frida check
+#      script against the live game process; captures frida-test.log.
+#   5. Uploads screenshot.png, screenshot-tap1/2.png, logcat.txt, muffin-log.txt,
+#      verdict.txt, install.log, launch.log, frida-test.log as artifacts.
+#
+# The run stays GREEN even when the app crashes or a Frida check fails —
+# a crash / failed check is a test RESULT, not a workflow failure.
+# Read frida-test.log + verdict.txt in the artifacts.
+#
+# Facts this file relies on (same rig as redroid-phone.yml, 2026-11-29):
+#   - Runner label `ubuntu-24.04-arm`: 4 vCPU, 16 GB RAM, 14 GB SSD, free/unlimited (public repo).
+#   - Image `redroid/redroid:13.0.0_64only-latest` (no `13.0.0-arm64` tag).
+#   - binder PROVEN working on the GitHub ARM runner; ashmem NOT available,
+#     fallback androidboot.use_memfd=true.
+#   - Launch uses `am start`, NOT `monkey` (monkey silently fails on Redroid).
+#   - The ARM64 runner image does NOT ship the Android SDK; adb comes from apt.
+#   - Overlay permission (SYSTEM_ALERT_WINDOW) granted with appops AFTER
+#     install and BEFORE launch (mod floating menu, Naruto run 5 lesson).
+#   - Google Drive links downloaded with gdown; plain HTTPS URLs use curl.
+#   - APKs over ~20 MB cannot be pushed with the contents API (82 MB whole
+#     and a 43 MB part both got HTTP 422; 20 MB parts pass) — split big APKs
+#     into 20 MB parts (.p00, .p01, …), push each part, dispatch with
+#     apk_url=<first part URL> + apk_parts=<count> + apk_sha256=<full sha>.
+#     The workflow reassembles the parts and verifies the SHA-256.
+#   - Frida client == gadget version: frida-tools 14.13.2 pairs with
+#     frida-gadget 17.31.0 (proven pair in the workshop, run 8, 2026-12-08). Pin the version.
+
+name: Redroid Phone — ImGui menu test run 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Direct HTTPS URL of the Frida-gadget APK to test (public link, no login; Google Drive links are downloaded with gdown). For a multi-part APK this is the FIRST part URL (…apk.p00) — see apk_parts."
+        required: true
+        type: string
+      apk_parts:
+        description: "Number of split parts the APK was pushed in (1 = whole file). GitHub contents API rejects ~43 MB in one PUT, but 20 MB parts pass — so an 82 MB APK goes as 4×20 MB parts named .p00…p03 and the workflow reassembles them."
+        required: false
+        default: "1"
+        type: string
+      apk_sha256:
+        description: "Expected SHA-256 of the reassembled APK (checked after reassembly when apk_parts > 1)"
+        required: false
+        default: ""
+        type: string
+      frida_script_url:
+        description: "Direct HTTPS URL of the Frida test script (.js)"
+        required: false
+        default: "https://raw.githubusercontent.com/dimaz26/redroid-phone/main/scripts/imgui-check.js"
+        type: string
+      wait_seconds:
+        description: "Seconds to wait after launch before the screenshot/tap steps"
+        required: false
+        default: "45"
+
+permissions:
+  contents: read
+
+jobs:
+  frida-test:
+    name: Boot Redroid ARM64 and run Frida test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
+      DEVICE: localhost:5555
+    steps:
+      - name: Show runner info
+        run: |
+          uname -a
+          uname -m
+          df -h
+          free -h
+          docker version
+
+      - name: Install adb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq android-tools-adb curl python3-pip
+          adb version
+
+      - name: Load binder / ashmem kernel modules
+        run: |
+          set -e
+          echo "== kernel: $(uname -r) =="
+          sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" \
+            || echo "WARN: linux-modules-extra install failed, trying modprobe anyway"
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          USE_MEMFD=false
+          if ! sudo modprobe ashmem_linux 2>/dev/null; then
+            echo "ashmem_linux not available, will use memfd instead"
+            USE_MEMFD=true
+          fi
+          echo "USE_MEMFD=$USE_MEMFD" >> "$GITHUB_ENV"
+          if [ ! -e /dev/binder ]; then
+            sudo mkdir -p /dev/binderfs
+            sudo mount -t binder binder /dev/binderfs || true
+          fi
+          echo "== binder devices =="
+          ls -l /dev/binder* /dev/binderfs/ 2>/dev/null || true
+          lsmod | grep -E 'binder|ashmem' || true
+          if [ ! -e /dev/binder ] && [ ! -e /dev/binderfs/binder ]; then
+            echo "::error::No binder interface found (/dev/binder or /dev/binderfs/binder). Redroid cannot boot on this kernel."
+            exit 1
+          fi
+
+      - name: Start Redroid
+        run: |
+          set -e
+          ARGS="androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320"
+          if [ "${USE_MEMFD:-false}" = "true" ]; then
+            ARGS="$ARGS androidboot.use_memfd=true"
+          fi
+          echo "Starting $REDROID_IMAGE with: $ARGS"
+          docker run -d --rm --name redroid --privileged \
+            --pull always \
+            -v "$PWD/redroid-data:/data" \
+            -p 5555:5555 \
+            "$REDROID_IMAGE" $ARGS
+          sleep 5
+          docker ps
+
+      - name: Wait for boot
+        run: |
+          set -e
+          echo "Waiting for Redroid to boot (up to 5 min)..."
+          BOOT_OK=""
+          for i in $(seq 1 60); do
+            adb connect "$DEVICE" >/dev/null 2>&1 || true
+            BOOT=$(adb -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$BOOT" = "1" ]; then
+              BOOT_OK=1
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$BOOT_OK" ]; then
+            echo "::error::Redroid did not boot within 5 minutes"
+            docker logs redroid 2>&1 | tail -n 100 || true
+            exit 1
+          fi
+          adb -s "$DEVICE" wait-for-device
+          echo "Android $(adb -s "$DEVICE" shell getprop ro.build.version.release | tr -d '\r') is up."
+          adb -s "$DEVICE" logcat -c
+
+      - name: Download, install, launch, verdict
+        run: |
+          APK_URL="${{ inputs.apk_url }}"
+          WAIT="${{ inputs.wait_seconds }}"
+          VERDICT="UNKNOWN"
+          REASON=""
+          PKG=""
+          PID=""
+          MAIN_PID=""
+          FATAL=0
+
+          echo "== Download APK =="
+          PARTS="${{ inputs.apk_parts }}"
+          SHA_EXPECTED="${{ inputs.apk_sha256 }}"
+          if [ "${PARTS:-1}" -gt 1 ] 2>/dev/null; then
+            echo "Multi-part APK: $PARTS parts, first URL $APK_URL"
+            BASE="${APK_URL%??}"
+            rm -f app.apk
+            for i in $(seq 0 $((PARTS - 1))); do
+              SUFFIX=$(printf '%02d' "$i")
+              PART_URL="${BASE}${SUFFIX}"
+              echo "Downloading part $i: $PART_URL"
+              if ! curl -fsSL --retry 2 -o "app.apk.part${SUFFIX}" "$PART_URL"; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="curl could not download APK part $i ($PART_URL)"
+                break
+              fi
+            done
+            if [ "$VERDICT" = "UNKNOWN" ]; then
+              cat app.apk.part* > app.apk
+              rm -f app.apk.part*
+              if [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="reassembled APK is empty"
+              elif [ -n "$SHA_EXPECTED" ]; then
+                SHA_GOT=$(sha256sum app.apk | awk '{print $1}')
+                echo "SHA-256 reassembled: $SHA_GOT (expected $SHA_EXPECTED)"
+                if [ "$SHA_GOT" != "$SHA_EXPECTED" ]; then
+                  VERDICT="DOWNLOAD_FAILED"
+                  REASON="SHA-256 mismatch after reassembly ($SHA_GOT != $SHA_EXPECTED)"
+                fi
+              fi
+            fi
+          else
+          case "$APK_URL" in
+            *drive.google.com*)
+              echo "Google Drive link detected, downloading with gdown"
+              python3 -m pip install --quiet --break-system-packages gdown \
+                || pip3 install --quiet --break-system-packages gdown
+              FILE_ID=$(echo "$APK_URL" | grep -oE '(id=|/d/)[A-Za-z0-9_-]+' | sed 's/^id=//; s|^/d/||' | head -n 1)
+              if [ -n "$FILE_ID" ]; then
+                gdown "$FILE_ID" -O app.apk || true
+              else
+                gdown "$APK_URL" -O app.apk || true
+              fi
+              if [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="gdown could not download the Drive APK URL"
+              fi
+              ;;
+            *)
+              if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="curl could not download the APK URL"
+              elif [ ! -s app.apk ]; then
+                VERDICT="DOWNLOAD_FAILED"
+                REASON="downloaded file is empty"
+              fi
+              ;;
+          esac
+          fi
+
+          if [ "$VERDICT" = "UNKNOWN" ]; then
+            MAGIC=$(head -c 2 app.apk | od -An -tx1 | tr -d ' \n')
+            if [ "$MAGIC" != "504b" ]; then
+              VERDICT="DOWNLOAD_FAILED"
+              REASON="downloaded file is not an APK (missing ZIP header)"
+            fi
+          fi
+
+          if [ "$VERDICT" = "UNKNOWN" ]; then
+            echo "== Packages before install =="
+            adb -s "$DEVICE" shell pm list packages -3 | tr -d '\r' | sort > packages_before.txt
+            echo "== Install APK ($(du -h app.apk | cut -f1)) =="
+            INSTALL_OK=0
+            if adb -s "$DEVICE" install -r app.apk > install.log 2>&1; then
+              if grep -q "Success" install.log; then
+                INSTALL_OK=1
+              fi
+            fi
+            if [ "$INSTALL_OK" != "1" ]; then
+              VERDICT="INSTALL_FAILED"
+              REASON="adb install failed (see install.log)"
+            else
+              adb -s "$DEVICE" shell pm list packages -3 | tr -d '\r' | sort > packages_after.txt
+              PKG=$(comm -13 packages_before.txt packages_after.txt | head -n 1 | sed 's/^package://')
+              if [ -z "$PKG" ]; then
+                COUNT=$(wc -l < packages_after.txt)
+                if [ "$COUNT" = "1" ]; then
+                  PKG=$(sed 's/^package://' packages_after.txt | head -n 1)
+                fi
+              fi
+              if [ -z "$PKG" ]; then
+                VERDICT="INSTALL_FAILED"
+                REASON="install reported success but no new package appeared (see install.log)"
+              else
+                echo "== Grant overlay permission BEFORE launch =="
+                adb -s "$DEVICE" shell appops set --uid "$PKG" SYSTEM_ALERT_WINDOW allow 2>&1 || true
+                adb -s "$DEVICE" shell appops get --uid "$PKG" SYSTEM_ALERT_WINDOW 2>&1 || true
+                echo "== Launch $PKG (am start, not monkey) =="
+                ACTIVITY=$(adb -s "$DEVICE" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$PKG" 2>/dev/null | tr -d '\r' | grep '/' | tail -n 1 | tr -d ' ')
+                if [ -n "$ACTIVITY" ]; then
+                  adb -s "$DEVICE" shell am start -W -n "$ACTIVITY" > launch.log 2>&1 || true
+                else
+                  echo "could not resolve launcher activity for $PKG" > launch.log
+                fi
+                # Capture the MAIN pid NOW (right after launch): the game can die
+                # during the wait below and Android may start a same-named service
+                # process afterwards (run 6: game pid 1993 SIGSEGV at 12s, a Firebase
+                # service pid 2314 took its place — pidof then returns the WRONG pid).
+                MAIN_PID=$(adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+                echo "main pid at launch: ${MAIN_PID:-none}"
+                echo "Waiting ${WAIT}s..."
+                sleep "$WAIT"
+                echo "== Screenshot 1 (menu collapsed + fullscreen dialog) =="
+                adb -s "$DEVICE" exec-out screencap -p > screenshot.png || true
+                echo "Tap 1 at (920,398) — dismiss 'Viewing full screen' dialog (GOT IT)"
+                adb -s "$DEVICE" shell input tap 920 398 || true
+                sleep 2
+                adb -s "$DEVICE" exec-out screencap -p > screenshot-tap1.png || true
+                echo "Tap 2 at (84,112) — Muffin title-bar collapse arrow: EXPAND menu"
+                adb -s "$DEVICE" shell input tap 84 112 || true
+                sleep 3
+                adb -s "$DEVICE" exec-out screencap -p > screenshot-tap2.png || true
+                echo "Tap 3 at (84,112) — Muffin title-bar collapse arrow: COLLAPSE menu"
+                adb -s "$DEVICE" shell input tap 84 112 || true
+                sleep 2
+                adb -s "$DEVICE" exec-out screencap -p > screenshot-tap3.png || true
+                echo "== Logcat =="
+                adb -s "$DEVICE" logcat -d > logcat.txt || true
+                grep -a 'MUFFIN' logcat.txt > muffin-log.txt || true
+                echo "MUFFIN lines: $(wc -l < muffin-log.txt)"
+                PID="$MAIN_PID"
+                MAIN_ALIVE=0
+                if [ -n "$MAIN_PID" ]; then
+                  if adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$MAIN_PID"; then
+                    MAIN_ALIVE=1
+                  fi
+                fi
+                if grep -q "FATAL EXCEPTION" logcat.txt; then
+                  FATAL=1
+                fi
+                DEATH=$(grep -E "Process $MAIN_PID exited due to signal|Process .*\(pid $MAIN_PID\) has died" logcat.txt 2>/dev/null | head -n 1 || true)
+                if [ "$MAIN_ALIVE" = "0" ]; then
+                  VERDICT="CRASHED"
+                  REASON="main process pid ${MAIN_PID:-gone} died before verdict${DEATH:+ — $DEATH} (see logcat.txt, screenshot.png)"
+                elif [ "$FATAL" = "1" ]; then
+                  VERDICT="CRASHED"
+                  REASON="main process pid $MAIN_PID alive but FATAL EXCEPTION in logcat"
+                else
+                  VERDICT="RUNNING"
+                  REASON="main process $PKG alive (pid $MAIN_PID), no fatal exception in logcat"
+                fi
+              fi
+            fi
+          fi
+
+          echo "${PKG:-}" > pkg.txt
+          echo "${MAIN_PID:-}" > pid.txt
+          {
+            echo "$VERDICT"
+            echo "package: ${PKG:-none}"
+            echo "apk_url: $APK_URL"
+            echo "apk_parts: ${PARTS:-1}"
+            echo "pid: ${PID:-gone}"
+            echo "fatal_exception: $FATAL"
+            echo "reason: $REASON"
+          } > verdict.txt
+          cat verdict.txt
+
+      - name: Frida test
+        if: always()
+        run: |
+          PKG=$(cat pkg.txt 2>/dev/null | tr -d '\r\n')
+          SCRIPT_URL="${{ inputs.frida_script_url }}"
+          echo "== Frida test for package: ${PKG:-none} =="
+          echo "NO PROCESS (game not running)" > frida-test.log
+          if [ -z "$PKG" ]; then
+            echo "No package recorded, skipping Frida test" >> frida-test.log
+            exit 0
+          fi
+          PID=$(cat pid.txt 2>/dev/null | tr -d '\r\n')
+          if [ -z "$PID" ]; then
+            echo "No main pid recorded (launch failed?), skipping Frida test" >> frida-test.log
+            exit 0
+          fi
+          if ! adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$PID"; then
+            echo "Main process $PKG (pid $PID) died before the Frida step (game crashed — see verdict.txt/logcat.txt), NOT attaching to any replacement process" >> frida-test.log
+            exit 0
+          fi
+          echo "Process $PKG alive (pid $PID), downloading test script" >> frida-test.log
+          if ! curl -fsSL -o frida-test.js "$SCRIPT_URL"; then
+            echo "FAILED to download Frida script from $SCRIPT_URL" >> frida-test.log
+            exit 0
+          fi
+          wc -c frida-test.js >> frida-test.log
+          echo "== Install frida-tools 14.13.2 (pairs with gadget 17.31.0) =="
+          echo "--- frida before install (a preinstalled newer frida shadows the pin) ---" >> frida-test.log
+          which -a frida >> frida-test.log 2>&1 || true
+          frida --version >> frida-test.log 2>&1 || echo "no frida on PATH before install" >> frida-test.log
+          python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || echo "frida-tools not installed before" >> frida-test.log
+          python3 -m pip install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || pip3 install --break-system-packages 'frida-tools==14.13.2' >> frida-test.log 2>&1 || echo "pip install frida-tools==14.13.2 FAILED (both attempts)" >> frida-test.log
+          echo "--- frida after install (fresh pip gives core 17.31.0: tools 14.13.2 allows frida>=17.26,<18 — fine, gadget is 17.31.0, matched pair) ---" >> frida-test.log
+          which -a frida >> frida-test.log 2>&1 || true
+          frida --version >> frida-test.log 2>&1 || true
+          python3 -m pip show frida-tools 2>/dev/null | grep -E '^(Name|Version|Location)' >> frida-test.log || true
+          echo "== Forward gadget port 27042 =="
+          adb -s "$DEVICE" forward tcp:27042 tcp:27042 >> frida-test.log 2>&1 || true
+          sleep 2
+          echo "== frida-ps (gadget must list the game process) =="
+          timeout 30 frida-ps -H 127.0.0.1:27042 >> frida-test.log 2>&1 || echo "frida-ps failed or timed out" >> frida-test.log
+          echo "== Run Frida test script (150s cap) =="
+          echo "Attaching by PID $PID (gadget process shows as 'Gadget', NOT the package name — '-n <pkg>' fails with 'unable to find process')" >> frida-test.log
+          timeout 150 frida -H 127.0.0.1:27042 -p "$PID" -l frida-test.js >> frida-test.log 2>&1 || echo "frida attach by PID ended with code $? (124 = timeout after script stayed attached, expected)" >> frida-test.log
+          if ! grep -q 'IMGUI-TEST-DONE' frida-test.log; then
+            echo "PID attach did not finish the script, fallback: -n Gadget" >> frida-test.log
+            timeout 150 frida -H 127.0.0.1:27042 -n Gadget -l frida-test.js >> frida-test.log 2>&1 || echo "frida fallback attach ended with code $? (timeout 124 is expected: the script prints FRIDA-TEST-DONE then stays attached)" >> frida-test.log
+          fi
+          echo "== After Frida: screenshot + logcat =="
+          adb -s "$DEVICE" exec-out screencap -p > screenshot-frida.png || true
+          adb -s "$DEVICE" logcat -d > logcat-frida.txt || true
+          if adb -s "$DEVICE" shell pidof "$PKG" 2>/dev/null | tr -d '\r' | grep -qw "$PID"; then
+            echo "process after frida: pid=$PID alive" >> frida-test.log
+          else
+            echo "process after frida: pid=$PID GONE" >> frida-test.log
+          fi
+          grep -c '^\[PASS\]' frida-test.log | xargs echo "PASS lines:" >> frida-test.log || true
+          grep -c '^\[FAIL\]' frida-test.log | xargs echo "FAIL lines:" >> frida-test.log || true
+          grep -c 'IMGUI-TEST-DONE' frida-test.log | xargs echo "IMGUI-TEST-DONE lines:" >> frida-test.log || true
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-imgui2-${{ github.run_number }}
+          path: |
+            screenshot.png
+            screenshot-tap1.png
+            screenshot-tap2.png
+            screenshot-tap3.png
+            screenshot-frida.png
+            logcat.txt
+            logcat-frida.txt
+            muffin-log.txt
+            verdict.txt
+            install.log
+            launch.log
+            pkg.txt
+            pid.txt
+            frida-test.log
+            frida-test.js
+          if-no-files-found: warn
+
+      - name: Stop Redroid
+        if: always()
+        run: docker rm -f redroid || true
