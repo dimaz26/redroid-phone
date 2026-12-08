@@ -5,7 +5,7 @@
 // libil2cpp.so -> repack -> sign -> install.
 // Target: Outerplane v1.4.22, UnityEngine.Time.get_timeScale (RVA 0x510AD2C,
 // file offset 0x5106D2C), patched to return 2.0f:
-//   mov w0, #0x40000000 ; ret  ==  00 00 a8 52 c0 03 5f d6
+//   fmov s0, #2.0 ; ret  ==  00 10 20 1e c0 03 5f d6
 // This script VERIFIES the patch in live memory and calls the method.
 // Observe-only: no game state is changed beyond the static patch itself,
 // no login, no mod feature is activated.
@@ -65,7 +65,7 @@
     try {
         var bytes = timeScalePtr.readByteArray(8);
         var h = hex(new Uint8Array(bytes));
-        check('E2 live bytes == patch 0000a852c0035fd6', h === '0000a852c0035fd6', 'bytes=' + h);
+        check('E2 live bytes == patch 0010201ec0035fd6', h === '0010201ec0035fd6', 'bytes=' + h);
     } catch (e) { bad('E2 read patched bytes', '' + e); }
 
     // ---- E3: call get_timeScale, expect 2.0 ----
